@@ -574,15 +574,14 @@ def test_intrabar_testnet_exec_fails_closed_without_data_pump(
     assert "data pump" in err.lower()
 
 
-def test_real_trading_node_bar_close_testnet_exec_stock_factory_gets_user_stream_watch(
+def test_real_trading_node_bar_close_testnet_exec_uses_rtb_client_and_watcher(
     tmp_path, monkeypatch, live_loop,
 ):
-    """T31/S25: the stock-factory bar_close lane also gets the watcher.
+    """S25/S31: bar_close testnet uses the single RTB exec client and watcher.
 
-    The execution client stays the stock BinanceFuturesExecutionClient (entry
-    and exit behaviour of bar_close is not changed); the watcher reaches it
-    through the captured client instance and the detection read through the
-    periodic reconciler installed for the lane.
+    The RTB subclass (single ALGO booking, measured clock at connect, submit
+    deadlines, authoritative lookups) is now shared by every real lane; the
+    watcher and reconciliation hooks still bind through the captured client.
     """
     from nautilus_trader.adapters.binance.futures.execution import (
         BinanceFuturesExecutionClient,
@@ -615,7 +614,8 @@ def test_real_trading_node_bar_close_testnet_exec_stock_factory_gets_user_stream
         value for key, value in registry.items() if str(key) == "BINANCE"
     )
     assert isinstance(client, BinanceFuturesExecutionClient)
-    assert type(client) is not bec.RTBBinanceFuturesExecutionClient
+    assert type(client) is bec.RTBBinanceFuturesExecutionClient
+    assert hasattr(client, "_rtb_submit_deadlines")
     strategy = node.trader.strategies()[0]
     watcher = strategy.__dict__.get("_live_user_stream_watcher")
     assert isinstance(watcher, UserStreamWatcher)
@@ -648,10 +648,10 @@ def test_real_trading_node_bar_close_testnet_exec_stock_factory_gets_user_stream
     assert reconciler._read_requested is True
 
 
-def test_real_trading_node_bar_close_mainnet_exec_stock_factory_gets_user_stream_watch(
+def test_real_trading_node_bar_close_mainnet_exec_uses_rtb_client_and_watcher(
     tmp_path, monkeypatch, live_loop,
 ):
-    """T31/S25: mainnet bar_close (stock factory) gets the watcher; stays closed."""
+    """S25/S31: mainnet bar_close uses the RTB exec client; stays closed."""
     from nautilus_trader.adapters.binance.futures.execution import (
         BinanceFuturesExecutionClient,
     )
@@ -697,7 +697,8 @@ def test_real_trading_node_bar_close_mainnet_exec_stock_factory_gets_user_stream
         value for key, value in registry.items() if str(key) == "BINANCE"
     )
     assert isinstance(client, BinanceFuturesExecutionClient)
-    assert type(client) is not bec.RTBBinanceFuturesExecutionClient
+    assert type(client) is bec.RTBBinanceFuturesExecutionClient
+    assert hasattr(client, "_rtb_submit_deadlines")
     strategy = node.trader.strategies()[0]
     watcher = strategy.__dict__.get("_live_user_stream_watcher")
     assert isinstance(watcher, UserStreamWatcher)

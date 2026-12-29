@@ -64,6 +64,8 @@ class UserStreamWatcher:
         wall_fn: Optional[Callable[[], float]] = None,
         poll_interval_s: float = POLL_INTERVAL_S,
         on_heartbeat: Optional[Callable[[], Any]] = None,
+        ignore_trade_lite: bool = False,
+        on_trade_lite: Optional[Callable[[str, str], Any]] = None,
     ) -> None:
         self._ws = ws_client
         self._loop = loop
@@ -77,6 +79,12 @@ class UserStreamWatcher:
         self._wall_fn = wall_fn if wall_fn is not None else (lambda: time.time() * 1000.0)
         self._poll_interval_s = max(0.01, float(poll_interval_s))
         self._on_heartbeat = on_heartbeat
+        # T45: Binance sends TRADE_LITE fills which the stock futures client
+        # drops while use_trade_lite is off ("TradeLite event received but not
+        # enabled in config").  Such a frame must not count as the stream
+        # having delivered our order, or the deaf proof never fires.
+        self._ignore_trade_lite = bool(ignore_trade_lite)
+        self._on_trade_lite = on_trade_lite
 
         self._armed = False
         self._stopped = False
@@ -223,6 +231,33 @@ class UserStreamWatcher:
                 text = str(raw)
             obj = json.loads(text)
         except Exception:
+            return
+        if self._ignore_trade_lite and isinstance(obj, dict) and obj.get("e") == "TRADE_LITE":
+            # The execution client drops this frame (use_trade_lite=false).
+            # Ask the venue on the owner loop; the frame never books a fill.
+            cid = obj.get("c")
+            trade_id = obj.get("t")
+            callback = self._on_trade_lite
+            if callable(callback) and isinstance(cid, str) and cid:
+                args = (cid, "" if trade_id is None else str(trade_id))
+
+                def dispatch(*_args: Any, _cb: Callable[[str, str], Any] = callback, _a: tuple = args) -> None:
+                    try:
+                        _cb(*_a)
+                    except Exception as exc:
+                        logger.warning(
+                            "[user_stream] dropped TRADE_LITE callback failed: %s: %s",
+                            type(exc).__name__, exc,
+                        )
+
+                loop = self._loop
+                if loop is not None:
+                    try:
+                        loop.call_soon_threadsafe(dispatch)
+                    except RuntimeError:
+                        dispatch()
+                else:
+                    dispatch()
             return
         for cid in _extract_client_order_ids(obj):
             if cid in self._rest_known:

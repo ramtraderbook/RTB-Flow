@@ -38,7 +38,8 @@ def test_stall_episode_and_warning_report_machine_cpu(monkeypatch, caplog):
     warnings = [r for r in caplog.records if r.name == "live.loop_stall"]
     assert len(warnings) == 1
     message = warnings[0].getMessage()
-    assert "machine CPU" in message and "75" in message
+    expected_cpu = f"{episode['machine_cpu_pct']:.1f}%"
+    assert "machine CPU" in message and expected_cpu in message
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="GetSystemTimes is Windows only")

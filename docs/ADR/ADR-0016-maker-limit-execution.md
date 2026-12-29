@@ -215,6 +215,24 @@ MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
   parada. No cambia la negativa de Replay a puntuar un ciclo ambiguo.
   No hay validación empírica maker en testnet/mainnet en esta entrega;
   el soporte de órdenes no demuestra fidelidad ni autoriza trading.
+- **Un solo cliente real y net/fill (run5).** Todos los carriles con venue real
+  usan `RTBBinanceExecClientFactory` (también `bar_close` y maker), con registro
+  único de fills ALGO, offset de reloj al conectar, deadlines de envío y
+  consultas autoritativas. El `ALGO_UPDATE` del net `closePosition` (cantidad 0)
+  se entrega a `PositionNet` o se ignora, nunca al parser de la librería. Si la
+  orden y sus trades no coinciden porque llenó otra pata, se repite la consulta
+  de la orden en el acto hasta 3 veces antes de volver al pace.
+- **Cancelación rechazada como orden no abierta (T45/S31).** Si el venue
+  responde `-2011` (o `-2013`) al cancelar una entrada LIMIT, la estrategia
+  consulta esa orden por su `client_order_id` en el acto (peso 1) y aplica el
+  resultado por la reconciliación existente: un fill total o parcial abre la
+  posición y envía su protección; una cancelación o expiración libera el cupo.
+  Los fallos transitorios reintentan con espera acotada. Mientras una entrada
+  `bar_close` aceptada siga abierta se vuelve a consultar cada 1,5 s, también
+  si el watcher reabrió el stream y lo cree vivo. Un `TRADE_LITE` que el
+  cliente descarta (`use_trade_lite=false`) ya no cuenta como informe para la
+  prueba de sordera. Al parar, una entrada LIMIT maker aún abierta entra en la
+  regla S26: se pregunta, se protege si llenó y se cierra antes de terminar.
 
 ## Pendientes
 

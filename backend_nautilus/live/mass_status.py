@@ -173,6 +173,10 @@ ENTRY_LOOKUP_RETRY_MAX_S = 5.0
 # room for repairs inside Binance's 2,400/min budget.
 USER_STREAM_DOWN_READ_INTERVAL_S = 1.5
 USER_STREAM_DOWN_READ_INTERVAL_MS = USER_STREAM_DOWN_READ_INTERVAL_S * 1000.0
+# T45: a dropped TRADE_LITE frame asks its open order once now, then at most
+# once after the last slice of a burst; frames closer than this are coalesced.
+TRADE_LITE_QUERY_PACE_MS = 1_000.0
+TRADE_LITE_SEEN_MAX = 5_000
 
 # A discarded/incomplete/activity read is retried after this spacing.
 DIFFERENCE_RETRY_INTERVAL_S = 1.0
@@ -557,6 +561,8 @@ class PeriodicMassStatusReconciler:
         self._identity_unconfirmed_attempts = 0
         self._identity_last_log_ms: Optional[float] = None
         self._lookup_backoff: dict[str, dict[str, Any]] = {}
+        self._trade_lite_seen: dict[tuple[str, str], None] = {}
+        self._trade_lite_state: dict[str, dict[str, Any]] = {}
         self._proof_stale = False
         self._flat_answer_seq: Optional[int] = None
         self._own_trade_identity_cid: Optional[str] = None
@@ -695,6 +701,122 @@ class PeriodicMassStatusReconciler:
     def answer_unknown_submit(self, client_order_id: Any) -> None:
         """Ask now, also when the strategy is not polling."""
         self.note_unknown_submit(client_order_id)
+        self._service_unanswered_entries(self._signed_now_ms())
+
+    def _own_open_order(self, cid: str) -> Any:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return None
+        try:
+            order = cache.order(ClientOrderId(cid))
+        except Exception:
+            return None
+        if order is None or getattr(order, "is_closed", False):
+            return None
+        if getattr(order, "instrument_id", None) not in (None, self._instrument_id):
+            return None
+        if str(getattr(order, "strategy_id", "")) == "EXTERNAL":
+            return None
+        return order
+
+    def _ask_trade_lite_order(self, cid: str, order: Any) -> None:
+        # Entry: the existing per-order resolver.  Reduce-only (stop, target,
+        # close): there is no per-entry resolver for them, so ask the mass
+        # status at once (request_read) and let its venue answer decide.
+        if getattr(order, "is_reduce_only", False):
+            self.request_read()
+        else:
+            self.query_entry_now(cid)
+
+    def note_trade_lite(self, client_order_id: Any, trade_id: Any = None) -> None:
+        """A TRADE_LITE frame the client drops named one of our open orders.
+
+        Never books a fill from the frame: it only asks the venue for the
+        order (entry) or the mass status (reduce-only), once per order and
+        trade id, coalescing a burst into one now + one after the last slice.
+        """
+        cid = _cid_text(client_order_id)
+        if not cid:
+            return
+        tid = "" if trade_id is None else str(trade_id)
+        if tid:
+            key = (cid, tid)
+            if key in self._trade_lite_seen:
+                return
+            self._trade_lite_seen[key] = None
+            while len(self._trade_lite_seen) > TRADE_LITE_SEEN_MAX:
+                del self._trade_lite_seen[next(iter(self._trade_lite_seen))]
+        order = self._own_open_order(cid)
+        if order is None:
+            self._trade_lite_state.pop(cid, None)
+            return
+        now = self._age_now_ms()
+        state = self._trade_lite_state.get(cid)
+        if state is None:
+            self._trade_lite_state[cid] = {
+                "last_ask_ms": now, "last_frame_ms": now, "pending": False,
+            }
+            self._ask_trade_lite_order(cid, order)
+            return
+        state["last_frame_ms"] = now
+        if (
+            not state["pending"]
+            and now - float(state["last_ask_ms"]) >= TRADE_LITE_QUERY_PACE_MS - 1e-9
+        ):
+            state["last_ask_ms"] = now
+            self._ask_trade_lite_order(cid, order)
+        else:
+            state["pending"] = True
+            if not getattr(order, "is_reduce_only", False):
+                info = self._unanswered_entries.get(cid)
+                if isinstance(info, dict):
+                    due = max(float(state["last_frame_ms"]), float(state["last_ask_ms"])) + TRADE_LITE_QUERY_PACE_MS
+                    info["next_ms"] = max(float(info.get("next_ms") or 0.0), due)
+
+    def _service_trade_lite_pending(self) -> None:
+        if not self._trade_lite_state:
+            return
+        now = self._age_now_ms()
+        for cid, state in list(self._trade_lite_state.items()):
+            if not state.get("pending"):
+                continue
+            order = self._own_open_order(cid)
+            if order is None:
+                self._trade_lite_state.pop(cid, None)
+                continue
+            due = max(
+                float(state.get("last_frame_ms", now)),
+                float(state.get("last_ask_ms", now)),
+            ) + TRADE_LITE_QUERY_PACE_MS
+            if not getattr(order, "is_reduce_only", False):
+                info = self._unanswered_entries.get(cid)
+                if isinstance(info, dict):
+                    info["next_ms"] = max(float(info.get("next_ms") or 0.0), due)
+            if now < due - 1e-9:
+                continue
+            if not getattr(order, "is_reduce_only", False) and cid in self._unanswered_inflight:
+                continue
+            state["last_ask_ms"] = now
+            state["pending"] = False
+            self._ask_trade_lite_order(cid, order)
+
+    def query_entry_now(self, client_order_id: Any, callback: Any = None) -> None:
+        """Ask one own order by client id at once (S31, weight 1), then retry."""
+        cid = _cid_text(client_order_id)
+        if not cid:
+            return
+        now = self._age_now_ms()
+        info = self._unanswered_entries.get(cid)
+        if info is None:
+            info = {"submitted_ms": now, "attempts": 0}
+            self._unanswered_entries[cid] = info
+        if callable(callback):
+            info["callback"] = callback
+        info["submitted_ms"] = min(
+            float(info.get("submitted_ms", now)), now - ENTRY_ANSWER_TIMEOUT_MS,
+        )
+        info.pop("next_ms", None)
+        self._unanswered_failures.pop(cid, None)
         self._service_unanswered_entries(self._signed_now_ms())
 
     def _age_now_ms(self) -> float:
@@ -841,6 +963,51 @@ class PeriodicMassStatusReconciler:
         self._unanswered_entries[cid] = info
         self._unanswered_failures.pop(cid, None)
 
+    def _is_bar_close_lane(self) -> bool:
+        fn = getattr(type(self._strategy), "_live_intrabar_protection_active", None)
+        if fn is None:
+            return False
+        try:
+            return not bool(fn(self._strategy))
+        except Exception:
+            return False
+
+    def _track_resting_entries(self) -> None:
+        """S31 bar_close: keep asking an accepted resting entry by client id."""
+        if not self._is_bar_close_lane():
+            return
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return
+        getter = getattr(cache, "orders_open", None)
+        if not callable(getter):
+            return
+        try:
+            orders = list(getter(instrument_id=self._instrument_id) or [])
+        except Exception:
+            try:
+                orders = list(getter() or [])
+            except Exception:
+                return
+        age_now = self._age_now_ms()
+        for order in orders:
+            if order is None or getattr(order, "is_closed", False):
+                continue
+            if getattr(order, "is_reduce_only", False):
+                continue
+            if "RTB-LEG:entry" not in {
+                str(t) for t in (getattr(order, "tags", None) or ())
+            }:
+                continue
+            cid = _cid_text(getattr(order, "client_order_id", None))
+            if not cid or cid in self._unanswered_entries:
+                continue
+            self._unanswered_entries[cid] = {
+                "submitted_ms": age_now - ENTRY_ANSWER_TIMEOUT_MS,
+                "attempts": 0,
+                "next_ms": age_now + ENTRY_ANSWER_TIMEOUT_MS,
+            }
+
     def _service_unanswered_entries(self, now_ms: float) -> None:
         """Ask REST for every entry whose answer is overdue (1 to 2 s)."""
         if not self._unanswered_entries:
@@ -855,6 +1022,9 @@ class PeriodicMassStatusReconciler:
                 continue
             backoff = self._unanswered_failures.get(cid)
             if backoff is not None and age_now < float(backoff.get("next_ms", 0.0)):
+                continue
+            next_ms = info.get("next_ms")
+            if next_ms is not None and age_now < float(next_ms):
                 continue
             if age_now - info["submitted_ms"] < ENTRY_ANSWER_TIMEOUT_MS - 1e-9:
                 continue
@@ -929,6 +1099,7 @@ class PeriodicMassStatusReconciler:
                             order = None
                     if report is not None:
                         self._note_watcher_rest_status(cid, report)
+                    callback = info.pop("callback", None) if isinstance(info, dict) else None
                     if report is None:
                         if status == "not_found":
                             if order is not None:
@@ -941,6 +1112,9 @@ class PeriodicMassStatusReconciler:
                                     )
                             self._unanswered_entries.pop(cid, None)
                             self._unanswered_failures.pop(cid, None)
+                            if callable(callback):
+                                try: callback(order, "absent", None)
+                                except Exception: pass
                             return
                         # Not proved alive: a reduce-only order is replaced.
                         self._note_doubtful(cid)
@@ -973,8 +1147,22 @@ class PeriodicMassStatusReconciler:
                         cid, order, report, now_ms,
                     )
                     if ok:
-                        self._unanswered_entries.pop(cid, None)
-                        self._unanswered_failures.pop(cid, None)
+                        if (
+                            getattr(report, "is_open", False)
+                            and not getattr(report, "reduce_only", False)
+                            and self._is_bar_close_lane()
+                        ):
+                            info["next_ms"] = (
+                                self._age_now_ms() + ENTRY_ANSWER_TIMEOUT_MS
+                            )
+                            info["submitted_ms"] = self._age_now_ms()
+                            self._unanswered_failures.pop(cid, None)
+                        else:
+                            self._unanswered_entries.pop(cid, None)
+                            self._unanswered_failures.pop(cid, None)
+                        if callable(callback):
+                            try: callback(order, "open" if getattr(report, "is_open", False) else "terminal", report)
+                            except Exception: pass
                     else:
                         failures = self._unanswered_failures.get(cid, {})
                         attempts = int(failures.get("attempts", 0) or 0) + 1
@@ -1037,10 +1225,45 @@ class PeriodicMassStatusReconciler:
         if (
             _quantity_float(report_filled) > _quantity_float(current_filled) + 1e-9
         ):
-            fills, trade_status = await self._single_order_trades(
+            fills, raw_trades, trade_status = await self._collect_order_trades(
                 report, cache_order, now_ms,
             )
-            if fills is None:
+            if trade_status == "fills_excess" and fills:
+                # The order snapshot is older than the venue trades (another
+                # slice filled meanwhile).  Ask the order report again at once
+                # (no pace), reusing the fetched trades, at most 3 times in a
+                # row; then fall back to the present pace.
+                total_trades = math.fsum(
+                    _quantity_float(fill.last_qty) for fill in fills
+                )
+                for _attempt in range(3):
+                    retry_now = self._exchange_now_ms() or now_ms
+                    fresh, _fresh_status = await self._single_order_report(
+                        cid, cache_order, retry_now,
+                    )
+                    if fresh is None:
+                        break
+                    self._note_watcher_rest_status(cid, fresh)
+                    report = fresh
+                    report_filled = fresh.filled_qty
+                    if abs(_quantity_float(report_filled) - total_trades) <= 1e-9:
+                        trade_status = "ok"
+                        break
+                    if _quantity_float(report_filled) < total_trades - 1e-9:
+                        continue
+                    trade_status = "fills_incomplete"
+                    break
+                if trade_status == "ok":
+                    self._record_venue_trades(list(raw_trades.values()))
+                else:
+                    logger.debug(
+                        "[live] order report %s trades unavailable: %s",
+                        cid, trade_status,
+                    )
+                    return False
+            elif trade_status == "ok":
+                self._record_venue_trades(list(raw_trades.values()))
+            else:
                 logger.debug(
                     "[live] order report %s trades unavailable: %s", cid, trade_status,
                 )
@@ -1230,6 +1453,8 @@ class PeriodicMassStatusReconciler:
         self._last_now_ms = max(self._last_now_ms, now)
         if self._session_first_activity_ms is None:
             self._session_first_activity_ms = now
+        self._track_resting_entries()
+        self._service_trade_lite_pending()
         self._service_unanswered_entries(now)
         if (
             self._prior_unresolved and not self._prior_inflight
@@ -1254,14 +1479,19 @@ class PeriodicMassStatusReconciler:
         fast_due = self._fast_confirmation_due
         self._ask_for_leftover_protection(now)
         requested = self._read_requested
-        # bar_close lanes keep their behaviour while the stream is alive: they
-        # read only when it is down or after it was reopened.
+        # A flat, quiet bar_close session with a healthy stream keeps its
+        # behaviour; an exposed one reads at the exposure cadence.
         intrabar = getattr(
             type(self._strategy), "_live_intrabar_protection_active", None,
         )
         if (
             intrabar is not None and not intrabar(self._strategy)
-            and not (stream_down or requested or fast_due or self._final_absence_cids)
+            and not exposed
+            and not (
+                stream_down or requested or fast_due
+                or self._final_absence_cids
+                or self._pending_difference is not None
+            )
         ):
             return
         if fast_due:
@@ -1270,7 +1500,7 @@ class PeriodicMassStatusReconciler:
             # A reconnect read starts at once unless the previous read started
             # less than the normal retry interval ago; reconnects in a row can
             # never turn into a zero-spacing read loop.
-            if self._last_attempt_ms is not None:
+            if self._last_attempt_ms is not None and self._last_result is not None:
                 min_start = self._last_attempt_ms + self._retry_interval_ms
                 if now < min_start - 1e-9:
                     return
@@ -1891,12 +2121,23 @@ class PeriodicMassStatusReconciler:
     async def _single_order_trades(
         self, report: OrderStatusReport, order: Any, now_ms: float,
     ) -> tuple[Optional[list], str]:
+        fills, raw_trades, status = await self._collect_order_trades(
+            report, order, now_ms,
+        )
+        if status != "ok":
+            return None, status
+        self._record_venue_trades(list(raw_trades.values()))
+        return fills, "ok"
+
+    async def _collect_order_trades(
+        self, report: OrderStatusReport, order: Any, now_ms: float,
+    ) -> tuple[Optional[list], dict[str, Any], str]:
         needed = _quantity_float(report.filled_qty)
         if needed <= 1e-12:
-            return [], "ok"
+            return [], {}, "ok"
         account = _futures_account(self._client)
         if account is None:
-            return None, "no_account"
+            return None, {}, "no_account"
         symbol = self._instrument_id.symbol.value
         order_id: Optional[int] = None
         if report.venue_order_id is not None:
@@ -1916,9 +2157,9 @@ class PeriodicMassStatusReconciler:
                 except TypeError:
                     trades = await account.query_user_trades(symbol=symbol)
         except Exception:
-            return None, "query_failed"
+            return None, {}, "query_failed"
         if trades is None:
-            return None, "incomplete"
+            return None, {}, "incomplete"
         by_id: dict[str, Any] = {}
         for trade in trades:
             trade_order_id = getattr(trade, "orderId", None)
@@ -1947,15 +2188,14 @@ class PeriodicMassStatusReconciler:
                     use_position_ids=use_position_ids,
                 )
             except Exception:
-                return None, "trade_parse_failed"
+                return None, {}, "trade_parse_failed"
             fills.append(fill)
             total += _quantity_float(fill.last_qty)
         if total + 1e-9 < needed:
-            return None, "fills_incomplete"
+            return fills, by_id, "fills_incomplete"
         if total > needed + 1e-9:
-            return None, "fills_excess"
-        self._record_venue_trades(list(by_id.values()))
-        return fills, "ok"
+            return fills, by_id, "fills_excess"
+        return fills, by_id, "ok"
 
     def _synthetic_missing_report(
         self, cache_order: Any, cid: str, now_ms: float,
@@ -4213,6 +4453,11 @@ class PeriodicMassStatusReconciler:
                                 trades = await self._fetch_proof_trades(now_ms)
                             if trades is not None:
                                 self._record_venue_trades(trades)
+                        note = getattr(
+                            self._strategy, "_bar_close_note_trade_read", None,
+                        )
+                        if callable(note) and note():
+                            retry_soon = True
                     except Exception:
                         pass
                     return
@@ -4256,6 +4501,12 @@ class PeriodicMassStatusReconciler:
                             self._unproved_in_a_row = 0
                             self._repaired_count += 1
                             self._last_repaired_ts_ms = now_ms
+                            sync = getattr(self._strategy, "_sync_live_episode_state", None)
+                            if callable(sync):
+                                try:
+                                    sync(force=True)
+                                except Exception:
+                                    pass
                             if abs(float(context.get("venue_net") or 0.0)) <= 1e-9:
                                 repaired_net = self._cache_net()
                                 if repaired_net is not None and abs(repaired_net) <= 1e-9:

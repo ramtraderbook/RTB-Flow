@@ -42,6 +42,7 @@ class PositionNet:
         self._retired: set[str] = set()  # old nets: never adopted, cancelled first
         self._tasks: set = set()
         self._lock: Any = None
+        self.last_algo_update: tuple[str, str] | None = None
 
     @property
     def account(self) -> Any:
@@ -109,6 +110,32 @@ class PositionNet:
         self.cid = NET_PREFIX + uuid.uuid4().hex[:24]
         self.state = "none"
         self._spawn(self._place(self.cid, side, price))
+
+    def on_algo_update(self, order_data: Any, ts_event: int | None = None) -> bool:
+        """Our closePosition net's ALGO_UPDATE: never goes to the base parser.
+
+        The stock adapter parses it as an OrderStatusReport and fails on the
+        zero quantity of a closePosition order.  Here it only feeds what the
+        net has use for: a fired net's actual order id (for its episode trades)
+        and the last status seen; other statuses are ignored.
+        """
+        caid = str(getattr(order_data, "caid", "") or "")
+        if not is_net_cid(caid):
+            return False
+        status = getattr(order_data, "X", None)
+        value = str(getattr(status, "value", status) or "")
+        self.last_algo_update = (caid, value)
+        actual = str(getattr(order_data, "ai", "") or "")
+        if value == "FINISHED":
+            if actual:
+                self.order_ids.add(actual)
+                self.strategy.__dict__["_episode_state_dirty"] = True
+        if (value in ("CANCELED", "EXPIRED") or (value == "FINISHED" and not actual)) and self.cid == caid:
+            req = getattr(self.client, "rtb_request_read", None)
+            if callable(req):
+                try: req()
+                except Exception: pass
+        return True
 
     async def _place(self, cid: str, side: str, price: str) -> None:
         from nautilus_trader.adapters.binance.common.enums import (
@@ -317,3 +344,7 @@ def install_position_net(strategy: Any, client: Any, loop: Any) -> None:
     net = PositionNet(strategy, client, loop)
     if loop is not None and net.account is not None:
         strategy._live_position_net = net
+        try:
+            setattr(client, "rtb_position_net", net)
+        except Exception:
+            pass

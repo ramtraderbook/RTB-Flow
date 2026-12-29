@@ -57,8 +57,9 @@ def test_runner_intrabar_real_venue_lanes_use_the_rtb_exec_factory():
 
     path = Path(__file__).resolve().parents[2] / "scripts" / "run_live_nautilus.py"
     src = path.read_text(encoding="utf-8")
-    assert src.count("RTBBinanceExecClientFactory, _captured_exec_clients,") == 2
+    assert src.count("RTBBinanceExecClientFactory, _captured_exec_clients,") == 1
     assert "BinanceLiveExecClientFactory, _captured_exec_clients," not in src
+    assert "_stock_factory" not in src
 
 
 def test_trading_node_builder_accepts_the_rtb_factory_directly():

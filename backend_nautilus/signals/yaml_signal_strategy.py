@@ -120,6 +120,8 @@ logger = get_logger("signals.yaml_signal_strategy")
 # thread of its own: the callback only wakes the event loop, never the strategy.
 LIVE_INTRABAR_SILENCE_TIMER_NAME = "rtb_live_intrabar_silence"
 LIVE_INTRABAR_SILENCE_TIMER_MS = 250.0
+LIVE_TERMINAL_PROOF_BOUND_MS = 2_000.0
+LIVE_TERMINAL_PROOF_TIMER_NAME = "rtb_terminal_proof"
 # Most exchange time one timer run may add: a step of the machine clock is not
 # time that passed at the exchange.
 LIVE_INTRABAR_SILENCE_MAX_STEP_MS = 1000.0
@@ -151,6 +153,16 @@ def _live_intrabar_active(strategy: object) -> bool:
         return bool(fn(strategy))
     except Exception:
         return False
+
+
+def _live_venue_ledger_active(strategy: object) -> bool:
+    """S24 ledger applies to live venue lanes: event modes and bar_close."""
+    if _live_intrabar_active(strategy):
+        return True
+    cfg = getattr(strategy, "_config", None)
+    if not getattr(cfg, "live_mode", False) or getattr(strategy, "_sim", None) is not None:
+        return False
+    return getattr(strategy, "_live_mass_status_reconciler", None) is not None
 
 
 def _user_stream_down_reason(strategy: object) -> Optional[str]:
@@ -1698,8 +1710,10 @@ class YAMLSignalStrategy(Strategy):
         """Nautilus cancels every clock timer on stop; live intrabar keeps a
         bounded shutdown-close retry timer armed after the base stop."""
         super().stop()
-        if _live_intrabar_active(self) or self.__dict__.get(
-            "_shutdown_unanswered_entry", False,
+        if (
+            _live_intrabar_active(self)
+            or _live_venue_ledger_active(self)
+            or self.__dict__.get("_shutdown_unanswered_entry", False)
         ):
             # The base stop cancelled every timer after on_stop armed it.
             self.__dict__["_shutdown_retry_armed"] = False
@@ -1923,6 +1937,7 @@ class YAMLSignalStrategy(Strategy):
         if (
             (
                 _live_intrabar_active(self)
+                or _live_venue_ledger_active(self)
                 or self.__dict__.get("_shutdown_unanswered_entry", False)
             )
             and getattr(self, "_instrument_id", None) is not None
@@ -3308,6 +3323,9 @@ class YAMLSignalStrategy(Strategy):
             or self.__dict__.get("_live_mass_status_reconciler") is None
         ):
             return False
+        resting = getattr(self, "_limit_entry", None)
+        if resting is not None and not getattr(resting.order, "is_closed", False):
+            return True
         entries = self._shutdown_unanswered_entry_orders()
         if (
             entries
@@ -3383,6 +3401,7 @@ class YAMLSignalStrategy(Strategy):
             self._rollback_tentative_native_entry()
         self._current_position = None
         self._pending_native_entry = None
+        self.__dict__["_shutdown_unanswered_entry"] = False
         self.__dict__["_shutdown_unanswered_done"] = True
         self._flush_live_snapshot_now()
         self._shutdown_end_tasks()
@@ -3396,7 +3415,11 @@ class YAMLSignalStrategy(Strategy):
 
     def _run_live_shutdown_close_retry(self, now_ms: Optional[float] = None) -> None:
         unanswered = self.__dict__.get("_shutdown_unanswered_entry", False)
-        if not _live_intrabar_active(self) and not unanswered:
+        if (
+            not _live_intrabar_active(self)
+            and not _live_venue_ledger_active(self)
+            and not unanswered
+        ):
             return
         if now_ms is None:
             try:
@@ -3409,6 +3432,12 @@ class YAMLSignalStrategy(Strategy):
             return
         if unanswered:
             self._run_shutdown_unanswered_entry(now_ms)
+            return
+        if (not _live_intrabar_active(self)
+                and (not self._shutdown_close_needs_booking()
+                     or not YAMLSignalStrategy._shutdown_unresolved_orders(self))):
+            self.__dict__["_shutdown_retry_done"] = True
+            self._cancel_live_shutdown_close_retry_timer()
             return
         if YAMLSignalStrategy._shutdown_leave_foreign_position(self) is not None:
             self.__dict__["_shutdown_retry_done"] = True
@@ -10891,6 +10920,12 @@ class YAMLSignalStrategy(Strategy):
         limit_entry = getattr(self, "_limit_entry", None)
         if limit_entry is not None and str(limit_entry.order.client_order_id) == str(cid):
             self._confirm_limit_entry_fill(limit_entry, fill)
+            # T45: the maker LIMIT fill creates _current_position here, after
+            # the early on_fill above.  Call it again now that the position of
+            # this entry exists; PositionNet dedupes by entry cid (one net per
+            # episode) and only spawns the net task, never delaying protection.
+            if _position_net is not None and getattr(self, "_current_position", None) is not None:
+                _position_net.on_fill(cid)
         elif limit_entry is not None:
             if self._native_open_trade is not None:
                 self._cancel_limit_entry()
@@ -12372,7 +12407,7 @@ class YAMLSignalStrategy(Strategy):
             # daily-loss gate reads the value; otherwise a sticky trip can fire
             # on the wrong first value (or miss the corrected one).
             _equity_target = None
-            if _live_intrabar_active(self):
+            if _live_venue_ledger_active(self):
                 _ledger_info = YAMLSignalStrategy._reconcile_native_ledger_on_close(
                     self, position, apply_equity=False,
                 )
@@ -12463,8 +12498,22 @@ class YAMLSignalStrategy(Strategy):
             self._intrabar_stop_queued_target = None
             YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
-        if _live_intrabar_active(self):
+        if _live_venue_ledger_active(self):
             YAMLSignalStrategy._reconcile_native_ledger_on_close(self, position)
+            if (not _live_intrabar_active(self)
+                    and YAMLSignalStrategy._bar_close_episode_uncertain(self)):
+                self.__dict__["_bar_close_trade_waiting"] = True
+                self.__dict__["_bar_close_trade_reads"] = 0
+                request = getattr(
+                    self.__dict__.get("_live_mass_status_reconciler"),
+                    "request_read", None,
+                )
+                if callable(request):
+                    try:
+                        request()
+                    except Exception:
+                        pass
+        if _live_intrabar_active(self):
             self._owner_call(
                 "on_position_closed", "on_position_closed",
             )
@@ -12504,6 +12553,14 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
+        if "-2022" in str(reason) and _live_venue_ledger_active(self):
+            order_ = YAMLSignalStrategy._cached_order(self, client_order_id)
+            req = getattr(self.__dict__.get("_live_mass_status_reconciler"), "request_read", None)
+            if order_ is not None and getattr(order_, "is_reduce_only", False) and callable(req):
+                try:
+                    req()
+                except Exception:
+                    pass
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_rejected", "on_order_event", "rejected",
@@ -12646,6 +12703,32 @@ class YAMLSignalStrategy(Strategy):
             cid, getattr(event, "reason", ""),
         )
 
+    @staticmethod
+    def _cancel_rejection_means_not_open(reason: Any) -> bool:
+        """The venue refused a cancel because the order is no longer open."""
+        text = str(reason or "")
+        if re.search(r"\bcode['\"]?\s*[:=]\s*(['\"]?)(-2011|-2013)\1", text):
+            return True
+        lowered = text.lower()
+        return "unknown order" in lowered or "does not exist" in lowered
+
+    def _ask_entry_outcome_now(self, cid: str, entry: Any = None) -> None:
+        reconciler = self.__dict__.get("_live_mass_status_reconciler")
+        ask = getattr(reconciler, "query_entry_now", None)
+        if callable(ask):
+            try:
+                ask(cid)
+                return
+            except Exception:
+                logger.exception("[maker] Could not ask the venue for LIMIT entry %s.", cid)
+        order = getattr(entry, "order", None)
+        if order is None:
+            return
+        try:
+            self.query_order(order)
+        except Exception:
+            logger.exception("[maker] Could not query LIMIT entry %s.", cid)
+
     def on_order_cancel_rejected(self, event: Any) -> None:
         YAMLSignalStrategy._stamp_native_event_time(self, event)
         entry = getattr(self, "_limit_entry", None)
@@ -12658,8 +12741,15 @@ class YAMLSignalStrategy(Strategy):
             if res is YAMLSignalStrategy._OWNER_FAULT or res:
                 return
         if entry is not None and cid == _order_cid_text(entry.order.client_order_id) and entry.cancel_requested:
-            logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
-                            "Verify and cancel the resting order on the venue.", cid)
+            if YAMLSignalStrategy._cancel_rejection_means_not_open(getattr(event, "reason", "")):
+                logger.warning(
+                    "[maker] LIMIT entry cancel refused (%s) because the order is "
+                    "not open; asking the venue for its outcome.", cid,
+                )
+                self._ask_entry_outcome_now(cid, entry)
+            else:
+                logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
+                                "Verify and cancel the resting order on the venue.", cid)
         elif (cid == _order_cid_text(getattr(self, "_bracket_sl_id", None))
               and cid in getattr(self, "_limit_pending_bracket_totals", ())
               and self._stop_resize_requires_replace()):
@@ -12699,6 +12789,117 @@ class YAMLSignalStrategy(Strategy):
         if not self._submit_native_exit(ExitSignal(reason, price), price, now_ms):
             logger.critical("[maker] Defensive close not dispatched; verify exposure and retry flatten.")
 
+    def _defer_terminal_proof(self, cid: Any, kind: str, event: Any) -> bool:
+        """T47/S31: only the venue's proof may count a protective leg cancelled."""
+        if not _live_venue_ledger_active(self):
+            return False
+        text = _order_cid_text(cid)
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if (not text or self.__dict__.get("_terminal_proof_replay") == text
+                or text in self.__dict__.get("_native_routine_cancel_ids", set())
+                or (_live_intrabar_active(self) and owner is not None and (
+                    text in getattr(owner, "doubted_ids", ())
+                    or text in getattr(owner, "expected_stop_cancels", ())
+                    or text in getattr(owner, "expected_target_cancels", ())))):
+            return False
+        order = YAMLSignalStrategy._cached_order(self, text)
+        tags = {str(t) for t in (getattr(order, "tags", None) or ())} if order is not None else set()
+        if not tags & {"RTB-LEG:stop_loss", "RTB-LEG:take_profit_1", "RTB-LEG:take_profit_2"}:
+            return False
+        ask = getattr(self.__dict__.get("_live_mass_status_reconciler"), "query_entry_now", None)
+        if not callable(ask):
+            return False
+        pending = self.__dict__.setdefault("_terminal_proofs", {})
+        if text in pending:
+            return True
+        start_ms = float(getattr(event, "ts_event", 0) or 0) / 1_000_000.0
+        if start_ms <= 0.0:
+            start_ms = YAMLSignalStrategy._terminal_proof_now_ms(self)
+        pending[text] = (kind, event, start_ms + LIVE_TERMINAL_PROOF_BOUND_MS)
+        YAMLSignalStrategy._arm_terminal_proof_timer(self)
+        ask(text, callback=lambda o, outcome, r, c=text: YAMLSignalStrategy._finish_terminal_proof(self, c, o, outcome, r))
+        return True
+
+    def _terminal_proof_now_ms(self) -> float:
+        try:
+            return float(self.clock.timestamp_ns()) / 1_000_000.0
+        except Exception:
+            return float(self._intrabar_event_now_ms() or 0.0)
+
+    def _arm_terminal_proof_timer(self) -> None:
+        clock = getattr(self, "clock", None)
+        if clock is None:
+            return
+        try:
+            names = getattr(clock, "timer_names", None)
+            names = list(names() if callable(names) else (names or []))
+            if LIVE_TERMINAL_PROOF_TIMER_NAME in names:
+                return
+            clock.set_timer(
+                LIVE_TERMINAL_PROOF_TIMER_NAME,
+                timedelta(milliseconds=50),
+                callback=self._on_terminal_proof_timer,
+            )
+        except Exception:
+            pass
+
+    def _cancel_terminal_proof_timer(self) -> None:
+        clock = getattr(self, "clock", None)
+        if clock is None:
+            return
+        try:
+            names = getattr(clock, "timer_names", None)
+            names = list(names() if callable(names) else (names or []))
+            if LIVE_TERMINAL_PROOF_TIMER_NAME in names:
+                clock.cancel_timer(LIVE_TERMINAL_PROOF_TIMER_NAME)
+        except Exception:
+            pass
+
+    def _on_terminal_proof_timer(self, event: Any = None) -> None:
+        loop = self._shutdown_loop_for_tasks()
+        if loop is not None and loop.is_running():
+            if self.__dict__.get("_terminal_proof_timer_scheduled"):
+                return
+            self.__dict__["_terminal_proof_timer_scheduled"] = True
+            try:
+                loop.call_soon_threadsafe(self._run_terminal_proof_timer)
+                return
+            except Exception:
+                self.__dict__["_terminal_proof_timer_scheduled"] = False
+        self._run_terminal_proof_timer()
+
+    def _run_terminal_proof_timer(self) -> None:
+        self.__dict__["_terminal_proof_timer_scheduled"] = False
+        pending = self.__dict__.get("_terminal_proofs") or {}
+        now_ms = YAMLSignalStrategy._terminal_proof_now_ms(self)
+        for cid in [c for c, item in pending.items() if now_ms >= item[2]]:
+            item = pending.pop(cid, None)
+            if item is not None:
+                YAMLSignalStrategy._replay_terminal_proof(self, cid, item)
+        if not pending:
+            YAMLSignalStrategy._cancel_terminal_proof_timer(self)
+
+    def _replay_terminal_proof(self, cid: str, item: Any) -> None:
+        kind, event, _deadline = item
+        self.__dict__["_terminal_proof_replay"] = cid
+        try:
+            (self.on_order_canceled if kind == "canceled" else self.on_order_expired)(event)
+        finally:
+            self.__dict__.pop("_terminal_proof_replay", None)
+
+    def _finish_terminal_proof(self, cid: str, order: Any, outcome: str, report: Any) -> None:
+        item = (self.__dict__.get("_terminal_proofs") or {}).pop(cid, None)
+        if item is None:
+            return
+        if not self.__dict__.get("_terminal_proofs"):
+            YAMLSignalStrategy._cancel_terminal_proof_timer(self)
+        filled = self._native_float(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0
+        status = str(getattr(getattr(report, "order_status", None), "name", getattr(report, "order_status", ""))).upper()
+        if (outcome == "open" or filled > 1e-12 or status in ("FILLED", "PARTIALLY_FILLED")
+                or self._native_float(getattr(report, "filled_qty", 0.0)) > 1e-12):
+            return
+        YAMLSignalStrategy._replay_terminal_proof(self, cid, item)
+
     def on_order_canceled(self, event: Any) -> None:
         YAMLSignalStrategy._stamp_native_event_time(self, event)
         """Maneja OrderCanceled de Nautilus para órdenes en vuelo (entrada o salida).
@@ -12727,6 +12928,8 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
+        if YAMLSignalStrategy._defer_terminal_proof(self, client_order_id, "canceled", event):
+            return
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_canceled", "on_order_event", "canceled",
@@ -12793,6 +12996,8 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
+        if YAMLSignalStrategy._defer_terminal_proof(self, client_order_id, "expired", event):
+            return
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_expired", "on_order_event", "expired",
@@ -14033,6 +14238,41 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return None
 
+    def _bar_close_episode_uncertain(self) -> bool:
+        """True while a closed bar_close episode has guessed/synthetic fills."""
+        if _live_intrabar_active(self) or not _live_venue_ledger_active(self):
+            return False
+        try:
+            ledger = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+        except Exception:
+            return False
+        for episode in (ledger or {}).get("episodes") or []:
+            if episode.get("open"):
+                continue
+            for trade in episode.get("trades") or []:
+                if (trade.get("commission_imputed") or trade.get("synthetic")
+                        or trade.get("invented_residual")
+                        or str(trade.get("commission_reason") or "")
+                        in ("commission_imputed", "synthetic_fill_used")
+                        or not str(trade.get("trade_id") or "").strip().isdigit()):
+                    return True
+        return False
+
+    def _bar_close_note_trade_read(self) -> bool:
+        """Bounded existing-pace retries while a bar_close episode waits."""
+        if not self.__dict__.get("_bar_close_trade_waiting"):
+            return False
+        if not self._bar_close_episode_uncertain():
+            self.__dict__.pop("_bar_close_trade_waiting", None)
+            self.__dict__.pop("_bar_close_trade_reads", None)
+            return False
+        reads = int(self.__dict__.get("_bar_close_trade_reads", 0)) + 1
+        self.__dict__["_bar_close_trade_reads"] = reads
+        if reads >= 3:
+            self.__dict__.pop("_bar_close_trade_waiting", None)
+            return False
+        return True
+
     # ── S24: episodes from flat to flat (venue trades are the only source) ─
     def record_live_venue_trades(self, trades: Any) -> None:
         """Remember real venue trades read by the mass status, by trade id."""
@@ -14113,7 +14353,7 @@ class YAMLSignalStrategy(Strategy):
                 for old in list(store)[:1024]:
                     store.pop(old, None)
             self.__dict__["_episode_state_dirty"] = True
-            if _live_intrabar_active(self):
+            if _live_venue_ledger_active(self):
                 state = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
                 if (
                     isinstance(state, dict)
@@ -14121,6 +14361,10 @@ class YAMLSignalStrategy(Strategy):
                     and not state.get("intervened_active")
                     and getattr(self, "_current_position", None) is None
                     and getattr(self, "_native_open_trade", None) is None
+                    and (
+                        _live_intrabar_active(self)
+                        or not state.get("incomplete_reason")
+                    )
                 ):
                     YAMLSignalStrategy._reconcile_native_ledger_on_close(
                         self, {"ts_event": 0}, force=True,
@@ -14361,7 +14605,7 @@ class YAMLSignalStrategy(Strategy):
                     row["intervened"] = True
 
     def _sync_live_episode_state(self, *, force: bool = False) -> Optional[dict]:
-        if not _live_intrabar_active(self) and not force:
+        if not _live_venue_ledger_active(self) and not force:
             return None
         dirty = bool(self.__dict__.get("_episode_state_dirty", True))
         state = self.__dict__.get("_live_episode_state")
@@ -14877,7 +15121,7 @@ class YAMLSignalStrategy(Strategy):
                     net = None
             if net is None or not math.isfinite(net) or abs(net) > 1e-9:
                 return False
-            if _live_intrabar_active(self):
+            if _live_venue_ledger_active(self):
                 try:
                     ledger = YAMLSignalStrategy._sync_live_episode_state(
                         self, force=True,
@@ -15693,7 +15937,7 @@ class YAMLSignalStrategy(Strategy):
         self, position: dict, *, force: bool = False, apply_equity: bool = True,
     ) -> Optional[dict]:
         """Apply the S24 episode ledger to rows, equity, saved state and daily loss."""
-        if not _live_intrabar_active(self) and not force:
+        if not _live_venue_ledger_active(self) and not force:
             return
         try:
             iid = getattr(self, "_instrument_id", None)
