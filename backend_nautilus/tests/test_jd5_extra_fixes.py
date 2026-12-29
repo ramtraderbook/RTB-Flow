@@ -31,7 +31,10 @@ def _open(s, v):
 
 
 def _live_stops(v):
-    return [o for o in v.o.values() if o.get("algo") and o["live"] and not o.get("oid")]
+    return [
+        o for o in v.o.values()
+        if o.get("algo") and o["live"] and not o.get("oid") and not o.get("cp")
+    ]
 
 
 def _run(s, v, until_ms, px=None):
@@ -274,5 +277,290 @@ def test_ceiling_stop_placed_once_again_for_second_position_same_session(
         assert len(created_stops()) == 4, (
             len(created_stops()), v.reqt,
         )
+    finally:
+        ledger.close()
+
+
+# ── L169: a false cancel notice must keep watching the working stop ──────────
+def _wait_reads(s, v, ms, dt=10):
+    t1 = v.t + ms
+    while v.t < t1:
+        D.run(s, v, v.t, min(t1, v.t + dt), v.px, dt)
+
+
+def _false_cancel(s, v, stop):
+    v.algo(stop, "CANCELED")  # notice only: the venue keeps the stop live
+
+
+def _watch_shown(s, v, stop):
+    # The false notice's 2 s proof bound expires, the watch begins and a
+    # complete read shows the stop working at the venue.
+    _wait_reads(s, v, 3_000)
+    assert s.__dict__.get("_bar_close_unproven_stop"), v.reqt
+    assert stop["live"] is True
+
+
+def _silent_loss(s, v, stop, delay_ms=0):
+    if delay_ms:
+        _wait_reads(s, v, delay_ms, dt=50)
+    stop["live"] = False  # gone without any report
+    t0 = v.t
+    _wait_reads(s, v, 9_000, dt=10)
+    new = [o for o in _live_stops(v) if o["c"] != stop["c"]]
+    return t0, new
+
+
+@DIRS
+@pytest.mark.parametrize("delay_ms", [3_000, 30_000, 300_000])
+def test_false_cancel_read_shows_then_silent_loss_restores_exactly_one(
+    tmp_path, monkeypatch, direction, delay_ms,
+):
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        _false_cancel(s, v, stop)
+        _watch_shown(s, v, stop)
+        # delay_ms counts from the notice; the first 3 s already elapsed.
+        t0, new = _silent_loss(s, v, stop, max(0, delay_ms - 3_000))
+        assert len(new) == 1, (delay_ms, v.reqt, [o["c"] for o in _live_stops(v)])
+        assert new[0]["q"] - new[0]["z"] + 1e-9 >= abs(v.pos)
+        stops = [r for r in v.reqt if r[0] >= t0 and r[1] == "stop"]
+        assert len(stops) == 1, (delay_ms, stops, v.reqt)
+        assert abs(v.pos) == pytest.approx(0.004)
+        assert s._current_position is not None
+    finally:
+        ledger.close()
+
+
+@DIRS
+def test_false_cancel_watch_restores_twice_in_one_position(
+    tmp_path, monkeypatch, direction,
+):
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        _false_cancel(s, v, stop)
+        _watch_shown(s, v, stop)
+        t0, new = _silent_loss(s, v, stop)
+        assert len(new) == 1, (v.reqt, _live_stops(v))
+        second = new[0]
+        _false_cancel(s, v, second)
+        _wait_reads(s, v, 3_000)
+        assert s.__dict__.get("_bar_close_unproven_stop"), v.reqt
+        t1, new2 = _silent_loss(s, v, second)
+        assert len(new2) == 1 and new2[0]["c"] != stop["c"], (
+            v.reqt, [o["c"] for o in _live_stops(v)],
+        )
+        assert [r for r in v.reqt if r[0] >= t0 and r[1] == "stop"] == [
+            r for r in v.reqt if r[0] >= t0 and r[1] == "stop" and r[0] < t1
+        ] + [r for r in v.reqt if r[0] >= t1 and r[1] == "stop"]
+        assert len([r for r in v.reqt if r[0] >= t0 and r[1] == "stop"]) == 2, v.reqt
+        assert abs(v.pos) == pytest.approx(0.004)
+    finally:
+        ledger.close()
+
+
+@DIRS
+def test_false_cancel_one_stale_flat_read_never_cancels_working_stop(
+    tmp_path, monkeypatch, direction,
+):
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        _false_cancel(s, v, stop)
+        _watch_shown(s, v, stop)
+        rec = s._live_mass_status_reconciler
+        orig = v.query_futures_position_risk
+        stale = {"left": 1}
+        import msgspec
+        from nautilus_trader.adapters.binance.futures.schemas.account import (
+            BinanceFuturesPositionRisk,
+        )
+
+        async def one_flat(symbol=None, **k):
+            rows = await orig(symbol=symbol, **k)
+            if stale["left"]:
+                stale["left"] -= 1
+                return [msgspec.convert(dict(
+                    symbol="BTCUSDT", positionSide="BOTH", positionAmt="0.000",
+                    entryPrice="50000", markPrice="50000", unRealizedProfit="0",
+                    liquidationPrice="0", isolatedMargin="0", updateTime=B + v.t,
+                ), BinanceFuturesPositionRisk)]
+            return rows
+
+        v.query_futures_position_risk = one_flat
+        t0 = v.t
+        rec.request_read()
+        _wait_reads(s, v, 12_000, dt=10)
+        rec.request_read()
+        _wait_reads(s, v, 2_000, dt=10)
+        assert stale["left"] == 0
+        assert not [r for r in v.reqt if r[0] >= t0 and r[1] == "cancel_stop"], v.reqt
+        assert stop["live"] is True
+        assert [o["c"] for o in _live_stops(v)] == [stop["c"]], v.reqt
+    finally:
+        ledger.close()
+
+
+@DIRS
+@pytest.mark.parametrize("notice", ["normal", "late", "lost", "read_between"])
+def test_false_cancel_then_stop_fires_flat_one_closed_row_nothing_left(
+    tmp_path, monkeypatch, direction, notice,
+):
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        _false_cancel(s, v, stop)
+        _watch_shown(s, v, stop)
+        held = []
+        if notice != "normal":
+            def hold(m):
+                o = m.get("o") or {}
+                cid = o.get("c") or o.get("caid")
+                if cid == stop["c"]:
+                    held.append(m)
+                    return True
+                return False
+            v.drop = hold
+        v.px = float(stop["sp"]) - v.sign * 120.0
+        v.trigger(stop)
+        _wait_reads(s, v, 5_500, dt=10)
+        if notice in ("late", "read_between"):
+            # A complete read after the fill must not place a new stop.
+            assert not [r for r in v.reqt if r[1] == "stop" and r[0] >= v.t - 6_000], v.reqt
+            v.drop = None
+            for m in held:
+                v.client._handle_user_ws_message(__import__("json").dumps(m).encode())
+            v.pump()
+        elif notice == "lost":
+            v.drop = None  # reports are gone for ever
+        _wait_reads(s, v, 15_000, dt=10)
+        assert abs(v.pos) <= 1e-9, (v.pos, v.reqt)
+        assert s._current_position is None
+        assert not _live_stops(v), _live_stops(v)
+        assert not [o for o in v.o.values() if o.get("algo") and o["live"]], v.reqt
+        rows = [r for r in s.native_trade_history if r.get("status") == "CLOSED"]
+        assert len(rows) == 1, rows
+        booked = sum(float(r.get("realized_pnl") or 0) for r in rows)
+        venue = sum(
+            (1 if o["S"] == "SELL" else -1) * q * px - q * px * 0.0005
+            for _tid, _t, o, q, px in v.trades
+        )
+        assert booked == pytest.approx(venue, abs=1e-6), (booked, venue, rows)
+    finally:
+        ledger.close()
+
+
+@DIRS
+def test_false_expiry_of_target_then_close_leaves_nothing(
+    tmp_path, monkeypatch, direction,
+):
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        target = next(
+            o for o in v.o.values()
+            if o.get("k") == "LIMIT" and o.get("r") and o.get("live")
+        )
+        v.otu(target, "EXPIRED", "EXPIRED")  # notice only; venue still has it
+        _wait_reads(s, v, 3_000, dt=10)
+        assert target["live"] is True
+        t0 = v.t
+        s._submit_native_exit(
+            __import__("backend_nautilus.signals.exit_manager", fromlist=["ExitSignal"]).ExitSignal(
+                "max_hold_time", v.px,
+            ),
+            v.px, B + v.t,
+        )
+        v.pump()
+        _wait_reads(s, v, 18_000, dt=10)
+        assert abs(v.pos) <= 1e-9, (v.pos, v.reqt)
+        assert s._current_position is None
+        assert not [o for o in v.o.values() if o.get("live")], (
+            [(o["k"], o["c"], o["z"], o["q"]) for o in v.o.values() if o.get("live")],
+            v.reqt,
+        )
+        assert target["live"] is False, v.reqt
+    finally:
+        ledger.close()
+
+
+@DIRS
+def test_false_cancel_then_ordinary_stop_move_keeps_one_stop(
+    tmp_path, monkeypatch, direction,
+):
+    from nautilus_trader.model.enums import OrderSide
+
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        _false_cancel(s, v, stop)
+        _watch_shown(s, v, stop)
+        rec = s._live_mass_status_reconciler
+        assert stop["c"] not in rec._final_absence_cids  # nothing while open
+        # Bar_close live never amends a STOP_MARKET; an ordinary replacement
+        # changes the bracket id (old stop cancelled, new stop submitted).
+        old = s.cache.order(__import__(
+            "nautilus_trader.model.identifiers", fromlist=["ClientOrderId"],
+        ).ClientOrderId(stop["c"]))
+        inst = s.cache.instrument(s._instrument_id)
+        side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
+        trigger = s._stop_trigger_price(s._current_position.current_sl, inst)
+        old_live = stop["live"]
+        stop["live"] = False  # ordinary move retired the old order at the venue
+        assert s._submit_bracket_sl(
+            side, s._safe_native_quantity(abs(v.pos)), trigger,
+        ) is True
+        rec.request_read()
+        _wait_reads(s, v, 8_000, dt=10)
+        assert len(_live_stops(v)) == 1, (v.reqt, [o["c"] for o in _live_stops(v)])
+        new = _live_stops(v)[0]
+        assert new["c"] != stop["c"]
+        assert not s.__dict__.get("_bar_close_unproven_stop"), v.reqt
+        assert old_live is True  # the false notice had never retired it
+        assert old is not None and new["q"] - new["z"] + 1e-9 >= abs(v.pos)
+        # The old id is handed over only when the position really closes.
+        from backend_nautilus.signals.exit_manager import ExitSignal
+        s._submit_native_exit(ExitSignal("max_hold_time", v.px), v.px, B + v.t)
+        v.pump()
+        _wait_reads(s, v, 12_000, dt=10)
+        assert abs(v.pos) <= 1e-9, v.reqt
+        assert stop["c"] in rec._final_absence_cids, v.reqt
+        assert not _live_stops(v)
+    finally:
+        ledger.close()
+
+
+@DIRS
+def test_false_cancel_with_fixed_close_position_net_keeps_net_working(
+    tmp_path, monkeypatch, direction,
+):
+    from backend_nautilus.live import position_net as PN
+    from backend_nautilus.tests.test_t38_position_net import NetVenue
+
+    original, D.Venue = D.Venue, NetVenue
+    try:
+        s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    finally:
+        D.Venue = original
+    try:
+        PN.install_position_net(s, v.client, v.loop)
+        _open(s, v)
+        assert len(s._live_position_net and v.nets()) == 1
+        net = v.nets()[0]
+        stop = _live_stops(v)[0]
+        _false_cancel(s, v, stop)
+        _watch_shown(s, v, stop)
+        assert net["live"] is True and s._live_position_net.state == "working"
+        t0, new = _silent_loss(s, v, stop)
+        assert len(new) == 1, v.reqt
+        assert net["live"] is True, v.reqt
+        assert s._live_position_net.state == "working", v.reqt
+        assert abs(v.pos) == pytest.approx(0.004)
     finally:
         ledger.close()

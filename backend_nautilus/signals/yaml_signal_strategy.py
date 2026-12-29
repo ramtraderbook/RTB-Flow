@@ -12530,6 +12530,14 @@ class YAMLSignalStrategy(Strategy):
             self.__dict__.pop("_bar_close_stop_reject_count", None)
             self.__dict__.pop("_bar_close_ceiling_stop_tried", None)
             self.__dict__.pop("_bar_close_ceiling_stop_cid", None)
+            self.__dict__.pop("_bar_close_unproven_stop", None)
+            handover = self.__dict__.pop("_bar_close_unproven_open_ids", None)
+            rec = self.__dict__.get("_live_mass_status_reconciler")
+            held = getattr(rec, "_final_absence_cids", None)
+            if handover and isinstance(held, set):
+                for _cid in handover:
+                    if _cid:
+                        held.add(_order_cid_text(_cid))
             YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
         if _live_venue_ledger_active(self):
@@ -12992,8 +13000,11 @@ class YAMLSignalStrategy(Strategy):
                 # The venue last said the leg is working: no replay; the next
                 # complete read decides, and its query/callback ends now.
                 YAMLSignalStrategy._end_terminal_proof_query(self, cid)
+                self.__dict__.setdefault("_bar_close_unproven_open_ids", set()).add(
+                    _order_cid_text(cid),
+                )
                 if _order_cid_text(cid) == _order_cid_text(getattr(self, "_bracket_sl_id", None)):
-                    self.__dict__["_bar_close_unproven_stop"] = cid
+                    self.__dict__["_bar_close_unproven_stop"] = (cid, float(now_ms))
                     rec = self.__dict__.get("_live_mass_status_reconciler")
                     request_read = getattr(rec, "request_read", None)
                     poll = getattr(rec, "poll", None)
@@ -13019,26 +13030,28 @@ class YAMLSignalStrategy(Strategy):
 
     def _bar_close_on_complete_read(self, snapshot: Any, now_ms: float) -> None:
         """The complete read after a stale-open proof decides the stop leg."""
-        cid = self.__dict__.pop("_bar_close_unproven_stop", None)
-        if not cid:
+        watch = self.__dict__.get("_bar_close_unproven_stop")
+        if not watch:
             return
+        cid, started_ms = watch if isinstance(watch, tuple) else (watch, 0.0)
         cid_text = _order_cid_text(cid)
         if not cid_text or cid_text != _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+            self.__dict__.pop("_bar_close_unproven_stop", None)
             return
+        if float(now_ms or 0.0) < float(started_ms):
+            return  # this read began before the watch
         from backend_nautilus.live.mass_status import PeriodicMassStatusReconciler
+        positions = (snapshot or {}).get("positions")
+        if not isinstance(positions, list) or abs(
+            PeriodicMassStatusReconciler._net_from_position_rows(positions)
+        ) <= 1e-9:
+            return  # flat/stale rows or unknown exposure: decide nothing
         open_ids = PeriodicMassStatusReconciler._venue_live_ids(
             snapshot or {"open_orders": [], "open_algo": []},
         )
         if cid_text in open_ids:
-            old = YAMLSignalStrategy._cached_order(self, cid)
-            if old is None or getattr(old, "is_closed", False):
-                # False notice marked it closed locally: keep it tracked and let
-                # the next read cancel it at the venue once the position is flat.
-                rec = self.__dict__.get("_live_mass_status_reconciler")
-                held = getattr(rec, "_final_absence_cids", None)
-                if isinstance(held, set):
-                    held.add(cid_text)
-            return  # the venue shows the stop working
+            return  # the venue shows the stop working: keep watching
+        self.__dict__.pop("_bar_close_unproven_stop", None)
         old = YAMLSignalStrategy._cached_order(self, cid)
         if old is None or getattr(old, "is_closed", False):
             self._bracket_sl_id = None
