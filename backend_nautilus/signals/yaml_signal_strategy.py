@@ -12753,10 +12753,12 @@ class YAMLSignalStrategy(Strategy):
         elif (cid == _order_cid_text(getattr(self, "_bracket_sl_id", None))
               and cid in getattr(self, "_limit_pending_bracket_totals", ())
               and self._stop_resize_requires_replace()):
-            self._recover_maker_stop_resize(cid, getattr(event, "ts_event", None))
+            self._recover_maker_stop_resize(cid, getattr(event, "ts_event", None), getattr(event, "reason", ""))
 
-    def _recover_maker_stop_resize(self, cid: Any, ts_event: int | None = None) -> None:
+    def _recover_maker_stop_resize(self, cid: Any, ts_event: int | None = None, reason: Any = None) -> None:
         cid = _order_cid_text(cid)
+        if reason is not None and self._cancel_rejection_means_not_open(reason) and _live_venue_ledger_active(self) and not _live_intrabar_active(self):
+            self._bar_close_wait_venue("stop_resize", reason, cid, ts_event)
         # Reconcile the current order after the venue reject has been applied
         # to the cache. Retry the cancel once; only a terminal cancel ACK may
         # submit a replacement. If retry is unavailable/refused, take the
@@ -12773,7 +12775,7 @@ class YAMLSignalStrategy(Strategy):
         self._limit_pending_bracket_totals.pop(cid, None)  # Do not replace on a late ACK.
         self._close_after_maker_stop_resize_failure("stop_resize_cancel_rejected", ts_event)
 
-    def _close_after_maker_stop_resize_failure(self, reason: str, ts_event: int | None) -> None:
+    def _close_after_maker_stop_resize_failure(self, reason: str, ts_event: int | None, *, _wait: bool = True) -> None:
         if _live_intrabar_active(self):
             self._owner_call(
                 "_close_after_maker_stop_resize_failure",
@@ -12783,6 +12785,7 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None or (self._pending_native_exit or {}).get("source") == "limit_full_exit":
             return
+        if _wait and self._bar_close_wait_venue("stop_resize", reason, None, ts_event): return
         logger.critical("[maker] %s; closing reduce-only.", reason)
         now_ms = (self.clock.timestamp_ns() if ts_event is None else ts_event) // 1_000_000
         price = self._get_current_price() or pos.current_sl
@@ -12826,6 +12829,25 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return float(self._intrabar_event_now_ms() or 0.0)
 
+    def _bar_close_wait_venue(self, kind, reason, cid, ts_event) -> bool:
+        rec = self.__dict__.get("_live_mass_status_reconciler"); req, status = getattr(rec, "request_read", None), getattr(rec, "status", None)
+        if not (_live_venue_ledger_active(self) and not _live_intrabar_active(self) and callable(req) and callable(status)): return False
+        wait = self.__dict__.get("_bar_close_venue_wait")
+        if wait is None:
+            now = float(ts_event) / 1e6 if ts_event else YAMLSignalStrategy._terminal_proof_now_ms(self); self.__dict__["_bar_close_venue_wait"] = wait = {"kind": kind, "reason": reason, "cid": cid, "deadline": now + LIVE_TERMINAL_PROOF_BOUND_MS, "count": int(status().get("count", 0))}
+        wait["reason"] = reason
+        try: req()
+        except Exception: pass
+        YAMLSignalStrategy._arm_terminal_proof_timer(self)
+        return True
+    def _resume_venue_wait(self, wait, answered, now_ms) -> None:
+        reason = wait.get("reason")
+        if wait.get("kind") == "close":
+            if getattr(self, "_pending_native_exit", None) is not None:
+                self._handle_exit_rejection("rejected", reason, client_order_id=wait.get("cid"), ts_event=int(now_ms * 1e6), charge_retry=not answered)
+        elif getattr(self, "_current_position", None) is not None:
+            self._close_after_maker_stop_resize_failure(reason or "stop_resize_cancel_rejected", int(now_ms * 1e6), _wait=False)
+        self.__dict__.pop("_bar_close_venue_wait", None)
     def _arm_terminal_proof_timer(self) -> None:
         clock = getattr(self, "clock", None)
         if clock is None:
@@ -12872,11 +12894,17 @@ class YAMLSignalStrategy(Strategy):
         self.__dict__["_terminal_proof_timer_scheduled"] = False
         pending = self.__dict__.get("_terminal_proofs") or {}
         now_ms = YAMLSignalStrategy._terminal_proof_now_ms(self)
+        wait = self.__dict__.get("_bar_close_venue_wait")
+        if wait is not None:
+            rec = self.__dict__.get("_live_mass_status_reconciler"); st = rec.status() if rec is not None and callable(getattr(rec, "status", None)) else {}
+            answered = int(st.get("count", 0)) > int(wait.get("count", 0)) and st.get("result") in ("unchanged", "repaired")
+            if answered or now_ms >= float(wait.get("deadline", 0.0)):
+                YAMLSignalStrategy._resume_venue_wait(self, wait, answered, now_ms)
         for cid in [c for c, item in pending.items() if now_ms >= item[2]]:
             item = pending.pop(cid, None)
             if item is not None:
                 YAMLSignalStrategy._replay_terminal_proof(self, cid, item)
-        if not pending:
+        if not (pending or self.__dict__.get("_bar_close_venue_wait")):
             YAMLSignalStrategy._cancel_terminal_proof_timer(self)
 
     def _replay_terminal_proof(self, cid: str, item: Any) -> None:
@@ -12891,7 +12919,7 @@ class YAMLSignalStrategy(Strategy):
         item = (self.__dict__.get("_terminal_proofs") or {}).pop(cid, None)
         if item is None:
             return
-        if not self.__dict__.get("_terminal_proofs"):
+        if not (self.__dict__.get("_terminal_proofs") or self.__dict__.get("_bar_close_venue_wait")):
             YAMLSignalStrategy._cancel_terminal_proof_timer(self)
         filled = self._native_float(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0
         status = str(getattr(getattr(report, "order_status", None), "name", getattr(report, "order_status", ""))).upper()
@@ -13183,7 +13211,7 @@ class YAMLSignalStrategy(Strategy):
 
     def _handle_exit_rejection(
         self, rejection_type: str, reason: Any, *, client_order_id: Any = None,
-        ts_event: Any = None,
+        ts_event: Any = None, charge_retry: bool = True,
     ) -> None:
         """Lógica común para rechazo/denegación de orden de salida nativa.
 
@@ -13197,6 +13225,8 @@ class YAMLSignalStrategy(Strategy):
         ``_pending_native_exit`` aquí. Sólo ``on_position_closed`` y
         ``_record_native_partial_close`` son los sitios de limpieza legítimos.
         """
+        if "-2022" in str(reason) and self._pending_native_exit is not None and self.__dict__.get("_bar_close_venue_wait") is None and self._bar_close_wait_venue("close", reason, client_order_id, ts_event):
+            return
         if _live_intrabar_active(self) and rejection_type in (
             "rejected", "denied", "canceled", "expired",
         ):
@@ -13498,14 +13528,14 @@ class YAMLSignalStrategy(Strategy):
                 )
                 return
 
-        self._native_exit_rejection_count += 1
+        self._native_exit_rejection_count += int(charge_retry)
 
         if self._handle_live_intrabar_close_rejection(
             rejection_type, reason, ts_event,
         ):
             return
 
-        if self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES:
+        if charge_retry and self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES:
             logger.critical(
                 "[native] exit order %s (reason=%s) — retry ceiling %d exhausted; "
                 "position remains open, _pending_native_exit stays set. "
@@ -13521,7 +13551,7 @@ class YAMLSignalStrategy(Strategy):
             "(attempt %d/%d)",
             rejection_type,
             reason,
-            self._native_exit_rejection_count,
+            max(1, self._native_exit_rejection_count),
             self._MAX_EXIT_REJECTION_RETRIES,
         )
         close_pct = float(self._pending_native_exit.get("close_pct") or 100.0)
