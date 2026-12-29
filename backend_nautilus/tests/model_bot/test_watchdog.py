@@ -343,10 +343,13 @@ def test_liveness_requires_lock_and_pid_identity_with_real_processes(tmp_path):
             str(holder.pid), encoding="utf-8")
         assert sup._supervisor_liveness(root, BOT)["alive"] is True
 
-        # Same pid field but a different process creation time: not ours.
+        # Same pid field but a different process creation time: cannot verify.
         sup._supervisor_identity_path(root, BOT).write_text(
             json.dumps(_identity(holder.pid, born + 100.0, root)), encoding="utf-8")
-        assert sup._supervisor_liveness(root, BOT)["alive"] is False
+        unknown = sup._supervisor_liveness(root, BOT)
+        assert unknown["state"] == "unknown"
+        assert "cannot verify" in unknown["detail"].lower()
+        assert "dead" not in unknown["detail"].lower()
 
         # A reused pid (alive bystander) without the lock is dead.
         sup._supervisor_identity_path(root, BOT).unlink()
@@ -404,14 +407,18 @@ def test_fall_log_has_evidence_and_no_command_lines(tmp_path, monkeypatch):
         rows = [json.loads(line) for line in
                 sup._supervisor_dir(root, BOT).joinpath("falls.jsonl").read_text(
                     encoding="utf-8").splitlines()]
-        assert len(rows) == 1
-        row = rows[0]
+        assert len(rows) == 2
+        row, outcome = rows
+        assert row["event"] == "fall"
+        assert outcome["event"] == "outcome"
+        assert row["fall_id"] == outcome["fall_id"]
         for key in ("detected_ts_ms", "last_heartbeat_ts_ms", "supervisor_pid",
-                    "worker_pids", "gone", "result", "revived_ts_ms",
-                    "processes_created_before_heartbeat"):
+                    "worker_pids", "gone", "processes_created_before_heartbeat"):
             assert key in row
+        for key in ("result", "revived_ts_ms"):
+            assert key in outcome
         assert row["gone"] == ["supervisor", "A", "B"]
-        assert row["result"] == "revived"
+        assert outcome["result"] == "revived"
         probes = row["processes_created_before_heartbeat"]
         match = [p for p in probes if p["script"] == "helper_script.py"]
         assert match
@@ -616,14 +623,18 @@ def test_status_healthy_keeps_existing_worker_line_format(tmp_path, monkeypatch,
         },
     }), encoding="utf-8")
     (sup_dir / "falls.jsonl").write_text("", encoding="utf-8")
+    from types import SimpleNamespace
     monkeypatch.setattr(sup, "_supervisor_liveness", lambda r, b: _alive(777))
+    monkeypatch.setattr(
+        sup, "_identify_worker",
+        lambda r, b, account, **k: ("ours", SimpleNamespace(pid=10 if account == "A" else 20)))
     monkeypatch.setattr(wd, "watchdog_liveness",
                         lambda r, b: {"running": False, "pid": None, "detail": "down"})
     assert sup.main(["status", "--state-root", str(root)]) == 0
     out = capsys.readouterr().out
     assert "supervisor_running=True" in out
     assert "  worker A: status=running pid=10 restarts=0 last_exit=None" in out
-    assert "  worker B: status=paused pid=20 restarts=2 last_exit=crashed_exit_1" in out
+    assert "  worker B: status=running pid=20 restarts=2 last_exit=crashed_exit_1" in out
     assert "falls=0" in out
 
 

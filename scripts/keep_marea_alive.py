@@ -2,7 +2,7 @@
 """Keep MAREA alive: separate, single-instance watchdog process (S14).
 
 Commands: start (detached), stop, status and internal run.
-It never trades, never edits account state and never undoes a deliberate stop.
+It never trades, never edits account state and never terminates any process.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import uuid
@@ -36,6 +37,7 @@ STABLE_RESET_S = 300.0
 PROCESS_LOOKBACK_MS = 180_000
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUPS = 5
+WATCHDOG_STOP_TIMEOUT_S = 5.0
 
 
 def _watchdog_lock_path(state_root: Path, bot_id: str) -> Path:
@@ -50,8 +52,34 @@ def _watchdog_log_path(state_root: Path, bot_id: str) -> Path:
     return sup._supervisor_dir(state_root, bot_id) / "watchdog.log"
 
 
+def _watchdog_stop_request_path(state_root: Path, bot_id: str) -> Path:
+    return sup._supervisor_dir(state_root, bot_id) / "watchdog.stop.request"
+
+
 def _falls_path(state_root: Path, bot_id: str) -> Path:
     return sup._supervisor_dir(state_root, bot_id) / "falls.jsonl"
+
+
+def _safe_log(message: str, *args, level=logging.WARNING, exc_info: bool = False) -> None:
+    try:
+        logging.getLogger("marea_watchdog").log(
+            level, message, *args, exc_info=exc_info)
+    except Exception:
+        pass
+
+
+def _safe_append(path: Path, record: dict) -> None:
+    try:
+        append_jsonl(path, record)
+    except Exception:
+        _safe_log("could not append fall log %s; recovery continues", path, exc_info=True)
+
+
+def _watchdog_stop_requested(state_root: Path, bot_id: str) -> bool:
+    try:
+        return _watchdog_stop_request_path(state_root, bot_id).is_file()
+    except OSError:
+        return False
 
 
 def watchdog_liveness(state_root: Path, bot_id: str) -> dict:
@@ -63,7 +91,7 @@ def watchdog_liveness(state_root: Path, bot_id: str) -> dict:
     identity = sup._read_json(_watchdog_identity_path(state_root, bot_id))
     if not identity:
         return {"running": False, "locked": True, "pid": None,
-                "detail": "lock held by an unverified process"}
+                "detail": "cannot verify: lock held without identity"}
     try:
         import psutil
 
@@ -84,7 +112,7 @@ def watchdog_liveness(state_root: Path, bot_id: str) -> dict:
                 "detail": "verified"}
     return {"running": False, "locked": True,
             "pid": int(identity["pid"]) if alive else None,
-            "detail": "lock held by an unverified process"}
+            "detail": "cannot verify: lock held by an unverified process"}
 
 
 def count_falls(state_root: Path, bot_id: str) -> int:
@@ -92,7 +120,7 @@ def count_falls(state_root: Path, bot_id: str) -> int:
     path = _falls_path(Path(state_root), bot_id)
     try:
         raw = path.read_bytes()
-    except FileNotFoundError:
+    except (OSError, FileNotFoundError):
         return 0
     for index, line in enumerate(raw.split(b"\n")):
         try:
@@ -119,14 +147,120 @@ def _iso(ts_s: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_s))
 
 
+def _basename(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        text = str(value).strip().strip("\"'")
+        name = text.replace("\\", "/").rsplit("/", 1)[-1]
+        return name or None
+    except Exception:
+        return None
+
+
+_PYTHON_NAMES = {"python", "python.exe", "pythonw", "pythonw.exe", "py", "py.exe"}
+_NODE_NAMES = {"node", "node.exe", "nodejs", "nodejs.exe"}
+_POWERSHELL_NAMES = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+_CMD_NAMES = {"cmd", "cmd.exe"}
+_SHELL_NAMES = {"bash", "bash.exe", "sh", "sh.exe", "zsh", "zsh.exe", "dash", "dash.exe"}
+
+
 def _script_name(command: list[str] | None) -> str | None:
-    for part in command or []:
-        try:
-            name = Path(str(part)).name
-        except Exception:
-            continue
-        if name.lower().endswith(".py"):
-            return name
+    """Only the interpreter's real script argument, basename; never arbitrary args."""
+    if not command:
+        return None
+    args = [str(part) for part in command]
+    exe_raw = _basename(args[0]) or ""
+    exe = exe_raw.lower()
+    rest = args[1:]
+    if exe in _PYTHON_NAMES or re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", exe):
+        i = 0
+        while i < len(rest):
+            token = rest[i]
+            if token == "--":
+                i += 1
+                if i < len(rest):
+                    return _basename(rest[i]) if rest[i] != "-" else None
+                return None
+            if token == "-c" or token.startswith("-c") and not token.startswith("--"):
+                return None
+            if token == "-m" or token.startswith("-m") and not token.startswith("--"):
+                module = rest[i + 1] if token == "-m" and i + 1 < len(rest) else (
+                    token[2:] if token.startswith("-m") and len(token) > 2 else None)
+                if module and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", module) \
+                        and not module.lower().endswith(".py"):
+                    return module
+                return None
+            if token in ("-X", "-W") and i + 1 < len(rest):
+                i += 2
+                continue
+            if token.startswith("-"):
+                i += 1
+                continue
+            if token == "-":
+                return None
+            return _basename(token)
+        return None
+    if exe in _NODE_NAMES:
+        i = 0
+        while i < len(rest):
+            token = rest[i]
+            low = token.lower()
+            if low in ("-e", "--eval", "-p", "--print") or low.startswith("--eval="):
+                return None
+            if token.startswith("-"):
+                if low in ("-r", "--require", "--loader") and i + 1 < len(rest):
+                    i += 2
+                    continue
+                i += 1
+                continue
+            return _basename(token)
+        return None
+    if exe in _POWERSHELL_NAMES:
+        i = 0
+        while i < len(rest):
+            low = rest[i].lower()
+            if low in ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec") \
+                    or low.startswith("-command:") or low.startswith("-encodedcommand:"):
+                return None
+            if low in ("-file", "-f"):
+                return _basename(rest[i + 1]) if i + 1 < len(rest) else None
+            i += 1
+        return None
+    if exe in _CMD_NAMES:
+        i = 0
+        while i < len(rest):
+            low = rest[i].lower()
+            if low in ("/c", "/k"):
+                if i + 1 >= len(rest):
+                    return None
+                token = rest[i + 1]
+                parts = [p for p in re.split(r"\s+", token.strip()) if p]
+                if not parts:
+                    return None
+                if parts[0].lower() in ("call", "start") and len(parts) > 1:
+                    return _basename(parts[1])
+                if parts[0].lower() in ("call", "start") and i + 2 < len(rest):
+                    return _basename(rest[i + 2])
+                return _basename(parts[0])
+            if low.startswith("/"):
+                i += 1
+                continue
+            return _basename(rest[i])
+        return None
+    if exe in _SHELL_NAMES:
+        i = 0
+        while i < len(rest):
+            token = rest[i]
+            if token == "--":
+                return _basename(rest[i + 1]) if i + 1 < len(rest) else None
+            if token.startswith("-") and token != "-":
+                if token == "-c" or (not token.startswith("--") and "c" in token[1:]):
+                    return None
+                i += 1
+                continue
+            return _basename(token)
+        return None
     return None
 
 
@@ -140,28 +274,27 @@ def _recent_processes(heartbeat_ms: int | None) -> list[dict]:
         import psutil
 
         recent = []
-        for proc in psutil.process_iter(
-                attrs=["pid", "ppid", "name", "create_time"]):
+        for proc in psutil.process_iter():
             try:
-                info = proc.info
-                created = info.get("create_time")
-                if created is None:
-                    continue
-                created_ms = float(created) * 1000.0
+                created = float(proc.create_time())
+                created_ms = created * 1000.0
                 if not (start_ms <= created_ms <= end_ms):
                     continue
-                recent.append((proc, info, float(created)))
+                recent.append((proc, created))
             except Exception:
                 continue
-        for proc, info, created in recent:
+        for proc, created in recent:
             try:
+                ppid = int(proc.ppid())
+                name = proc.name()
                 command = proc.cmdline()
+                pid = int(proc.pid)
             except Exception:
-                command = None
+                continue
             out.append({
-                "pid": int(info.get("pid") or 0),
-                "ppid": int(info.get("ppid") or 0),
-                "name": info.get("name"),
+                "pid": pid,
+                "ppid": ppid,
+                "name": name,
                 "create_time": created,
                 "script": _script_name(command),
             })
@@ -172,7 +305,8 @@ def _recent_processes(heartbeat_ms: int | None) -> list[dict]:
 
 
 def _capture_fall(state_root: Path, bot_id: str, now: float) -> dict:
-    now_ms = int(now * 1000)
+    now_ts = float(now)
+    now_ms = int(now_ts * 1000)
     saved_sup = sup._read_json(sup._supervisor_state_path(state_root, bot_id)) or {}
     supervisor_pid = saved_sup.get("pid")
     if not supervisor_pid:
@@ -189,7 +323,7 @@ def _capture_fall(state_root: Path, bot_id: str, now: float) -> dict:
     workers: dict[str, dict] = {}
     gone: list[str] = []
     live = sup._supervisor_liveness(state_root, bot_id)
-    if not live.get("alive"):
+    if not live.get("alive") or live.get("state") == "dead":
         gone.append("supervisor")
     for account in ACCOUNT_IDS:
         account_state = sup._read_account_state(state_root, bot_id, account) or {}
@@ -213,7 +347,7 @@ def _capture_fall(state_root: Path, bot_id: str, now: float) -> dict:
     return {
         "fall_id": uuid.uuid4().hex,
         "detected_ts_ms": now_ms,
-        "detected_at": _iso(now),
+        "detected_at": _iso(now_ts),
         "last_heartbeat_ts_ms": last_heartbeat_ms,
         "last_heartbeat_at": _iso(last_heartbeat_ms / 1000.0) if last_heartbeat_ms else None,
         "supervisor_pid": supervisor_pid,
@@ -224,40 +358,194 @@ def _capture_fall(state_root: Path, bot_id: str, now: float) -> dict:
     }
 
 
+def _parse_legacy_start_options(command: list[str] | None, state_root: Path,
+                                bot_id: str) -> dict | None:
+    if not command:
+        return None
+    script_index = None
+    for index, part in enumerate(command):
+        if _basename(str(part)) == "model_paper_supervisor.py":
+            script_index = index
+            break
+    if script_index is None:
+        return None
+    tokens = list(command[script_index + 1:])
+    if "_supervise" not in tokens:
+        return None
+    tokens = tokens[tokens.index("_supervise") + 1:]
+    opts = {
+        "bot_id": bot_id,
+        "state_root": str(state_root),
+        "decision_source": None,
+        "config": None,
+        "dry_run": False,
+        "synthetic_decisions": False,
+        "synthetic_stage_seconds": 45.0,
+        "poll_interval": None,
+        "log_level": "info",
+    }
+    value_opts = {
+        "--decision-source", "--config", "--synthetic-stage-seconds",
+        "--poll-interval", "--log-level", "--bot-id", "--state-root",
+    }
+    i = 0
+    while i < len(tokens):
+        token = str(tokens[i])
+        if not token.startswith("--"):
+            i += 1
+            continue
+        if "=" in token:
+            name, value = token.split("=", 1)
+            inline = True
+        else:
+            name, value = token, None
+            inline = False
+        if name == "--dry-run":
+            opts["dry_run"] = True
+            i += 1
+            continue
+        if name == "--synthetic-decisions":
+            opts["synthetic_decisions"] = True
+            i += 1
+            continue
+        if name in value_opts:
+            if not inline:
+                if i + 1 >= len(tokens):
+                    break
+                value = str(tokens[i + 1])
+                i += 2
+            else:
+                i += 1
+            if name == "--decision-source":
+                opts["decision_source"] = value
+            elif name == "--config":
+                opts["config"] = value
+            elif name == "--synthetic-stage-seconds":
+                try:
+                    opts["synthetic_stage_seconds"] = float(value)
+                except (TypeError, ValueError):
+                    pass
+            elif name == "--poll-interval":
+                try:
+                    opts["poll_interval"] = float(value) if value is not None else None
+                except (TypeError, ValueError):
+                    pass
+            elif name == "--log-level":
+                opts["log_level"] = str(value)
+            continue
+        if not inline and i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("--"):
+            i += 2
+        else:
+            i += 1
+    return opts
+
+
+def _capture_legacy_start_options(state_root: Path, bot_id: str) -> dict | None:
+    path = sup._last_start_path(state_root, bot_id)
+    saved = sup._read_json(path)
+    if isinstance(saved, dict) and saved:
+        return saved
+    live = sup._supervisor_liveness(state_root, bot_id)
+    state = live.get("state") or ("alive" if live.get("alive") else "dead")
+    if state != "alive" or not live.get("pid"):
+        return None
+    try:
+        import psutil
+
+        command = psutil.Process(int(live["pid"])).cmdline()
+    except Exception:
+        return None
+    if not sup._cmdline_is_supervisor(command, state_root, bot_id):
+        return None
+    parsed = _parse_legacy_start_options(command, state_root, bot_id)
+    if not parsed:
+        return None
+    parsed["captured_from_legacy"] = True
+    parsed["captured_ts_ms"] = int(time.time() * 1000)
+    try:
+        sup._atomic_json(path, parsed)
+    except Exception:
+        _safe_log("could not save captured legacy launch options durably")
+    return parsed
+
+
+def _resolve_start_options(state_root: Path, bot_id: str) -> tuple[argparse.Namespace, str, bool]:
+    saved = sup._read_json(sup._last_start_path(state_root, bot_id))
+    source = "last_start"
+    if not isinstance(saved, dict) or not saved:
+        saved = _capture_legacy_start_options(state_root, bot_id)
+        source = "legacy_captured"
+    sup_state = sup._read_json(sup._supervisor_state_path(state_root, bot_id)) or {}
+    state_dry = sup_state.get("dry_run")
+    incomplete = False
+    if isinstance(saved, dict) and saved:
+        dry_run = bool(saved.get("dry_run", False)) or state_dry is True
+        args = argparse.Namespace(
+            state_root=str(state_root),
+            bot_id=bot_id,
+            decision_source=saved.get("decision_source"),
+            config=saved.get("config"),
+            dry_run=dry_run,
+            synthetic_decisions=bool(saved.get("synthetic_decisions", False)),
+            synthetic_stage_seconds=float(saved.get("synthetic_stage_seconds", 45.0)),
+            poll_interval=saved.get("poll_interval"),
+            log_level=str(saved.get("log_level", "info")),
+        )
+    else:
+        incomplete = True
+        if state_dry is True:
+            dry_run = True
+            source = "supervisor_state_dry_run"
+        elif state_dry is False:
+            dry_run = False
+            source = "defaults_confirmed_by_state"
+        else:
+            dry_run = True
+            source = "defaults_unknown_safe_dry_run"
+        args = argparse.Namespace(
+            state_root=str(state_root),
+            bot_id=bot_id,
+            decision_source=None,
+            config=None,
+            dry_run=dry_run,
+            synthetic_decisions=False,
+            synthetic_stage_seconds=45.0,
+            poll_interval=None,
+            log_level="info",
+        )
+    args._options_source = source
+    args._options_incomplete = incomplete
+    return args, source, incomplete
+
+
 def _build_start_args(state_root: Path, bot_id: str) -> argparse.Namespace:
-    saved = sup._read_json(sup._last_start_path(state_root, bot_id)) or {}
-    return argparse.Namespace(
-        state_root=str(state_root),
-        bot_id=bot_id,
-        decision_source=saved.get("decision_source"),
-        config=saved.get("config"),
-        dry_run=bool(saved.get("dry_run", False)),
-        synthetic_decisions=bool(saved.get("synthetic_decisions", False)),
-        synthetic_stage_seconds=float(saved.get("synthetic_stage_seconds", 45.0)),
-        poll_interval=saved.get("poll_interval"),
-        log_level=str(saved.get("log_level", "info")),
-    )
+    args, _, _ = _resolve_start_options(Path(state_root), bot_id)
+    return args
 
 
 class Watchdog:
     def __init__(self, state_root: Path, bot_id: str, *, interval: float = DEFAULT_INTERVAL_S,
-                 start_fn=None, clock=time.time) -> None:
+                 start_fn=None, clock=None, wall_clock=None, stop_check=None) -> None:
         self.state_root = Path(state_root)
         self.bot_id = bot_id
         self.interval = float(interval)
         self._start_fn = start_fn
-        self._clock = clock
+        self._mono = clock or time.monotonic
+        self._wall = wall_clock or time.time
+        self._stop_check = stop_check
         self.dead_checks = 0
         self.alive_since: float | None = None
         self.backoff_index = 0
         self.next_attempt = 0.0
         self.active_fall: dict | None = None
         self.fall_attempt = 0
+        self._last_mono: float | None = None
 
     def _start(self, args) -> int:
         if self._start_fn is not None:
             return int(self._start_fn(args))
-        return int(sup.cmd_start(args, _operation_lock_held=True))
+        return int(sup.cmd_start(
+            args, _operation_lock_held=True, abort_check=self._stop_check))
 
     def _start_blocked_result(self, rc: int) -> str:
         if rc == 0:
@@ -270,12 +558,21 @@ class Watchdog:
         return f"failed_rc_{rc}"
 
     def tick(self, now: float | None = None) -> None:
-        real_clock = now is None
-        if now is None:
-            now = self._clock()
+        real_tick = now is None
+        wall_start = float(self._wall())
+        if real_tick:
+            mono = float(self._mono())
+            wall_for_record = wall_start
+        else:
+            mono = float(now)
+            if self._last_mono is not None and mono < self._last_mono:
+                # Clock stepped backwards: keep scheduling monotonic and moving.
+                mono = self._last_mono + max(self.interval, 0.05)
+            wall_for_record = float(now) if float(now) > 1_000_000_000 else wall_start
+        self._last_mono = mono
 
-        def end_time() -> float:
-            return self._clock() if real_clock else float(now)
+        def record_wall() -> float:
+            return float(self._wall()) if real_tick else wall_for_record
 
         sup_dir = sup._supervisor_dir(self.state_root, self.bot_id)
         if sup._stop_intent_path(self.state_root, self.bot_id).is_file():
@@ -293,69 +590,126 @@ class Watchdog:
             return
 
         live = sup._supervisor_liveness(self.state_root, self.bot_id)
-        if live.get("alive"):
+        state = live.get("state") or (
+            "alive" if live.get("alive") else (
+                "dead" if not live.get("locked", False) else "unknown"))
+        if state == "alive":
             self.dead_checks = 0
             self.active_fall = None
+            try:
+                _capture_legacy_start_options(self.state_root, self.bot_id)
+            except Exception:
+                pass
             if self.alive_since is None:
-                self.alive_since = now
-            if now - self.alive_since >= STABLE_RESET_S:
+                self.alive_since = mono
+            if mono - self.alive_since >= STABLE_RESET_S:
                 self.backoff_index = 0
                 self.next_attempt = 0.0
             return
-        self.alive_since = None
-        if live.get("locked") and not live.get("alive"):
+        if state == "unknown":
+            self.dead_checks = 0
             return
+        self.alive_since = None
         self.dead_checks += 1
         if self.dead_checks < DEAD_CHECKS_REQUIRED:
             return
         if self.active_fall is None:
-            self.active_fall = _capture_fall(self.state_root, self.bot_id, now)
+            try:
+                self.active_fall = _capture_fall(
+                    self.state_root, self.bot_id, record_wall())
+            except Exception:
+                _safe_log("could not capture full fall evidence", exc_info=True)
+                now_wall = record_wall()
+                self.active_fall = {
+                    "fall_id": uuid.uuid4().hex,
+                    "detected_ts_ms": int(now_wall * 1000),
+                    "detected_at": _iso(now_wall),
+                    "last_heartbeat_ts_ms": None,
+                    "last_heartbeat_at": None,
+                    "supervisor_pid": None,
+                    "worker_pids": {},
+                    "workers": {},
+                    "gone": ["supervisor"],
+                    "processes_created_before_heartbeat": [],
+                }
             self.fall_attempt = 0
-        if now < self.next_attempt:
+            confirmed = dict(self.active_fall)
+            confirmed["event"] = "fall"
+            _safe_append(_falls_path(self.state_root, self.bot_id), confirmed)
+        if mono < self.next_attempt:
             return
 
         op_lock = FileLock(op_path)
-        if not op_lock.acquire():
+        try:
+            acquired = op_lock.acquire()
+        except Exception:
+            acquired = False
+        if not acquired:
             return
         attempted = False
         rc = 1
+        stop_after = False
+        options_source = None
+        options_incomplete = False
         try:
             if sup._stop_intent_path(self.state_root, self.bot_id).is_file():
                 return
             if not _ever_started(self.state_root, self.bot_id):
                 return
-            if sup._supervisor_liveness(self.state_root, self.bot_id).get("alive"):
+            live2 = sup._supervisor_liveness(self.state_root, self.bot_id)
+            state2 = live2.get("state") or (
+                "alive" if live2.get("alive") else (
+                    "dead" if not live2.get("locked", False) else "unknown"))
+            if state2 != "dead":
                 return
             if self.active_fall is None:
-                self.active_fall = _capture_fall(self.state_root, self.bot_id, now)
+                self.active_fall = _capture_fall(
+                    self.state_root, self.bot_id, record_wall())
                 self.fall_attempt = 0
-            args = _build_start_args(self.state_root, self.bot_id)
+            args, options_source, options_incomplete = _resolve_start_options(
+                self.state_root, self.bot_id)
+            # Backoff advances before start/log so neither can skip it.
+            delay = BACKOFF_S[min(self.backoff_index, len(BACKOFF_S) - 1)]
+            self.next_attempt = mono + delay
+            self.backoff_index = min(self.backoff_index + 1, len(BACKOFF_S) - 1)
+            if options_incomplete:
+                _safe_log("fall recovery launch options incomplete; source=%s", options_source)
             attempted = True
             try:
                 rc = self._start(args)
             except Exception:
-                logging.getLogger("marea_watchdog").exception("MAREA start failed")
+                _safe_log("MAREA start failed", exc_info=True)
                 rc = 99
-            self.fall_attempt += 1
-            result = self._start_blocked_result(rc)
-            finished = end_time()
-            record = dict(self.active_fall)
-            record.update({
-                "attempt": self.fall_attempt,
-                "result": result,
-                "revived_ts_ms": int(finished * 1000) if rc == 0 else None,
-                "revived_at": _iso(finished) if rc == 0 else None,
-            })
-            append_jsonl(_falls_path(self.state_root, self.bot_id), record)
-            delay = BACKOFF_S[min(self.backoff_index, len(BACKOFF_S) - 1)]
-            self.next_attempt = finished + delay
-            self.backoff_index = min(self.backoff_index + 1, len(BACKOFF_S) - 1)
-            if rc == 0:
-                self.active_fall = None
+            stop_after = sup._stop_intent_path(self.state_root, self.bot_id).is_file()
         finally:
             op_lock.release()
         if not attempted:
             return
+        if stop_after:
+            try:
+                sup.cmd_stop(argparse.Namespace(
+                    state_root=str(self.state_root), bot_id=self.bot_id))
+            except Exception:
+                _safe_log("could not stop MAREA after late stop intent", exc_info=True)
+        self.fall_attempt += 1
+        finished_wall = float(self._wall())
+        if stop_after:
+            result = "revived_then_stopped" if rc == 0 else f"stopped_during_start_rc_{rc}"
+        else:
+            result = self._start_blocked_result(rc)
+        record = dict(self.active_fall)
+        record.update({
+            "event": "outcome",
+            "attempt": self.fall_attempt,
+            "result": result,
+            "revived_ts_ms": int(finished_wall * 1000) if rc == 0 and not stop_after else None,
+            "revived_at": _iso(finished_wall) if rc == 0 and not stop_after else None,
+            "launch_options_source": options_source,
+            "launch_options_incomplete": bool(options_incomplete),
+        })
+        _safe_append(_falls_path(self.state_root, self.bot_id), record)
+        if rc == 0 and not stop_after:
+            self.active_fall = None
 
 
 def _cmd_run(args) -> int:
@@ -370,15 +724,22 @@ def _cmd_run(args) -> int:
         return 4
     sup._set_low_priority()
     logger = logging.getLogger("marea_watchdog")
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-    sup._rotate_log(_watchdog_log_path(state_root, bot_id))
-    handler = RotatingFileHandler(
-        _watchdog_log_path(state_root, bot_id), maxBytes=LOG_MAX_BYTES,
-        backupCount=LOG_BACKUPS, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    logger.propagate = False
+    try:
+        logger.setLevel(logging.INFO)
+        logger.handlers.clear()
+        try:
+            sup._rotate_log(_watchdog_log_path(state_root, bot_id))
+            handler = RotatingFileHandler(
+                _watchdog_log_path(state_root, bot_id), maxBytes=LOG_MAX_BYTES,
+                backupCount=LOG_BACKUPS, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            logger.addHandler(handler)
+        except Exception:
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+        logger.propagate = False
+    except Exception:
+        pass
     try:
         import psutil
 
@@ -389,29 +750,43 @@ def _cmd_run(args) -> int:
         pid = os.getpid()
         born = time.time()
     try:
-        sup._atomic_json(_watchdog_identity_path(state_root, bot_id), {
-            "pid": pid,
-            "create_time": born,
-            "bot_id": bot_id,
-            "state_root": str(state_root.resolve()),
-            "started_ts_ms": int(time.time() * 1000),
-        })
-        logger.info("%s watchdog starting pid=%s state_root=%s interval=%.1f",
-                    DISPLAY_NAME, pid, state_root, args.interval)
-        watch = Watchdog(state_root, bot_id, interval=args.interval)
+        try:
+            sup._atomic_json(_watchdog_identity_path(state_root, bot_id), {
+                "pid": pid,
+                "create_time": born,
+                "bot_id": bot_id,
+                "state_root": str(state_root.resolve()),
+                "started_ts_ms": int(time.time() * 1000),
+            })
+        except Exception:
+            _safe_log("could not write watchdog identity", exc_info=True)
+        _safe_log("%s watchdog starting pid=%s state_root=%s interval=%.1f",
+                  DISPLAY_NAME, pid, state_root, args.interval, level=logging.INFO)
+        stop_request = _watchdog_stop_request_path(state_root, bot_id)
+        watch = Watchdog(
+            state_root, bot_id, interval=args.interval,
+            stop_check=lambda: _watchdog_stop_requested(state_root, bot_id))
         try:
             while True:
+                if stop_request.is_file():
+                    break
                 try:
                     watch.tick()
+                except SystemExit:
+                    raise
                 except Exception:
-                    logger.exception("watchdog tick failed")
-                time.sleep(max(0.05, float(args.interval)))
+                    _safe_log("watchdog tick failed", exc_info=True)
+                deadline = time.monotonic() + max(0.05, float(args.interval))
+                while time.monotonic() < deadline:
+                    if stop_request.is_file():
+                        break
+                    time.sleep(min(0.2, max(0.02, deadline - time.monotonic())))
         finally:
             try:
                 identity = sup._read_json(_watchdog_identity_path(state_root, bot_id)) or {}
                 if identity.get("pid") == pid:
                     _watchdog_identity_path(state_root, bot_id).unlink(missing_ok=True)
-            except OSError:
+            except Exception:
                 pass
             lock.release()
     except Exception:
@@ -430,6 +805,10 @@ def _cmd_start(args) -> int:
         print(f"{DISPLAY_NAME}: watchdog is already running (pid={live.get('pid')})",
               file=sys.stderr)
         return 1
+    try:
+        _watchdog_stop_request_path(state_root, bot_id).unlink(missing_ok=True)
+    except OSError:
+        pass
     cmd = [
         sys.executable, "-B", str(Path(__file__).resolve()), "run",
         "--bot-id", bot_id, "--state-root", str(state_root),
@@ -460,36 +839,40 @@ def _cmd_start(args) -> int:
 def _cmd_stop(args) -> int:
     state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
     bot_id = args.bot_id
-    live = watchdog_liveness(state_root, bot_id)
-    if not live.get("running"):
-        if live.get("locked"):
-            print(f"{DISPLAY_NAME}: watchdog lock is held by an unverified process; "
-                  "nothing killed", file=sys.stderr)
-            return 1
+    lock_path = _watchdog_lock_path(state_root, bot_id)
+    request_path = _watchdog_stop_request_path(state_root, bot_id)
+    if not (lock_path.exists() and sup._is_locked(lock_path)):
+        try:
+            request_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         print(f"{DISPLAY_NAME}: watchdog is not running")
         return 0
-    pid = int(live["pid"])
     try:
-        import psutil
-
-        proc = psutil.Process(pid)
-        proc.terminate()
-        try:
-            proc.wait(timeout=5.0)
-        except psutil.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5.0)
+        sup._atomic_json(request_path, {
+            "id": uuid.uuid4().hex,
+            "ts_ms": int(time.time() * 1000),
+        })
     except Exception as exc:
-        print(f"{DISPLAY_NAME}: could not stop watchdog pid {pid}: {exc}", file=sys.stderr)
+        print(f"{DISPLAY_NAME}: could not write watchdog stop request: {exc}",
+              file=sys.stderr)
         return 1
-    deadline = time.time() + 10.0
-    while time.time() < deadline and watchdog_liveness(state_root, bot_id)["running"]:
+    deadline = time.monotonic() + WATCHDOG_STOP_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if not (lock_path.exists() and sup._is_locked(lock_path)):
+            try:
+                request_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            print(f"{DISPLAY_NAME}: watchdog stopped (MAREA keeps running)")
+            return 0
         time.sleep(0.1)
-    if watchdog_liveness(state_root, bot_id)["running"]:
-        print(f"{DISPLAY_NAME}: watchdog did not stop within timeout", file=sys.stderr)
-        return 1
-    print(f"{DISPLAY_NAME}: watchdog stopped pid={pid} (MAREA keeps running)")
-    return 0
+    print(
+        f"{DISPLAY_NAME}: watchdog did not exit within {WATCHDOG_STOP_TIMEOUT_S:.0f} s; "
+        "nothing was killed and the stop request remains",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _cmd_status(args) -> int:
