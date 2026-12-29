@@ -1906,7 +1906,8 @@ class YAMLSignalStrategy(Strategy):
                 )
             else:
                 self._pending_native_exit_reason = "end_of_data_force_close"
-                if self._has_venue_protection() and not _live_intrabar_stop:
+                if (self._has_venue_protection() and not _live_intrabar_stop
+                        and self._live_native_brackets_active()):
                     self.__dict__["_shutdown_keep_stop"] = True
                 try:
                     intended_price = self._get_current_price()
@@ -1927,7 +1928,10 @@ class YAMLSignalStrategy(Strategy):
                 # has really filled; a refused, partial or unanswered close keeps
                 # the remaining quantity covered at the venue.
                 if self._has_venue_protection() and not _live_intrabar_stop:
-                    self._cancel_bracket_orders(stop=False)
+                    if self._live_native_brackets_active():
+                        self._cancel_bracket_orders(stop=False)
+                    else:
+                        self._cancel_bracket_orders()
                 try:
                     drain = getattr(self, "_maker_drain", None)
                     if drain is None:
@@ -8238,7 +8242,9 @@ class YAMLSignalStrategy(Strategy):
         entry = getattr(self, "_limit_entry", None)
         raw_cid = event.client_order_id
         cid = _order_cid_text(raw_cid)
-        if cid == _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+        if (self._live_native_brackets_active()
+                and not _live_intrabar_active(self)
+                and cid == _order_cid_text(getattr(self, "_bracket_sl_id", None))):
             self.__dict__["_bar_close_stop_reject_count"] = 0
         if entry is not None and entry.cancel_requested and _order_cid_text(entry.order.client_order_id) == cid:
             self._cancel_limit_entry()
@@ -13737,6 +13743,8 @@ class YAMLSignalStrategy(Strategy):
         next_count = self._native_exit_rejection_count + int(charge_retry)
         if (
             charge_retry
+            and self._live_native_brackets_active()
+            and not _live_intrabar_active(self)
             and next_count == self._MAX_EXIT_REJECTION_RETRIES
             and float(self._pending_native_exit.get("close_pct") or 100.0) >= 100.0
             and YAMLSignalStrategy._working_reduce_only_uses_position(self)
@@ -13751,10 +13759,11 @@ class YAMLSignalStrategy(Strategy):
             return
 
         if charge_retry and self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES:
-            # RULE 1: at the ceiling the stop must still be working.
-            YAMLSignalStrategy._ensure_bar_close_stop_at_ceiling(
-                self, rejection_type, reason, ts_event,
-            )
+            if self._live_native_brackets_active() and not _live_intrabar_active(self):
+                # RULE 1: at the ceiling the stop must still be working.
+                YAMLSignalStrategy._ensure_bar_close_stop_at_ceiling(
+                    self, rejection_type, reason, ts_event,
+                )
             logger.critical(
                 "[native] exit order %s (reason=%s) — retry ceiling %d exhausted; "
                 "position remains open, _pending_native_exit stays set. "
@@ -15318,6 +15327,9 @@ class YAMLSignalStrategy(Strategy):
     def _ensure_bar_close_stop_at_ceiling(
         self, rejection_type: Any, reason: Any, ts_event: Any,
     ) -> None:
+        if not (self._live_native_brackets_active()
+                and not _live_intrabar_active(self)):
+            return
         if self.__dict__.get("_bar_close_ceiling_stop_tried"):
             return
         if YAMLSignalStrategy._shutdown_stop_quantity(self) > 1e-9:

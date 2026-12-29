@@ -564,3 +564,53 @@ def test_false_cancel_with_fixed_close_position_net_keeps_net_working(
         assert abs(v.pos) == pytest.approx(0.004)
     finally:
         ledger.close()
+
+
+@DIRS
+def test_on_stop_backtest_cancels_all_brackets_then_closes_live_keeps_stop(
+    tmp_path, monkeypatch, direction,
+):
+    # Backtest: same requests and order as on master (stop + targets, then close).
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        target_ids = [
+            str(getattr(s, a))
+            for a in ("_bracket_tp1_id", "_bracket_tp2_id")
+            if getattr(s, a, None) is not None
+        ]
+        assert target_ids, v.reqt
+        s._config.live_mode = False
+        s._native_bracket_exits = True
+        v.lat = v.ack = 1
+        t0, n0 = v.t, len(v.reqt)
+        s.on_stop()
+        _run(s, v, t0 + 50, None)
+        reqs = [(k, c) for _t, k, c in v.reqt[n0:] if k in ("cancel_stop", "cancel", "close")]
+        assert reqs[:1] == [("cancel_stop", stop["c"])], reqs
+        assert reqs[1:1 + len(target_ids)] == [
+            ("cancel", cid) for cid in target_ids
+        ], reqs
+        assert reqs[1 + len(target_ids):2 + len(target_ids)] and reqs[
+            1 + len(target_ids)
+        ][0] == "close", reqs
+    finally:
+        ledger.close()
+
+    # Live: the working stop stays until the close fills; targets are cancelled.
+    s, v, ledger = _session(tmp_path, monkeypatch, direction)
+    try:
+        _open(s, v)
+        stop = _live_stops(v)[0]
+        v.fail["close"] = lambda cid: D.err(-2022, "ReduceOnly Order is rejected.")
+        v.lat = v.ack = 1
+        t0, n0 = v.t, len(v.reqt)
+        s.on_stop()
+        _run(s, v, t0 + 50, None)
+        reqs = [(k, c) for _t, k, c in v.reqt[n0:] if k in ("cancel_stop", "cancel", "close")]
+        assert not [r for r in reqs if r[0] == "cancel_stop"], reqs
+        assert stop["live"] is True, v.reqt
+        assert s.__dict__.get("_shutdown_keep_stop") is True
+    finally:
+        ledger.close()
