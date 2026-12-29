@@ -78,6 +78,49 @@ scripts\stop_model_paper.cmd
 - **flatten** closes the position. A running account reopens it at the next
   decision; pause first to stay flat. Repeating it during a close does nothing.
 
+## Watchdog (separate process, S14)
+
+A separate watchdog can start MAREA again if its supervisor and workers die on
+their own. It only calls the normal `start` path with the same `--state-root`,
+so account states continue unchanged. It does not trade, does not edit state,
+does not start with Windows and is not started by MAREA.
+
+```bat
+scripts\start_marea_watchdog.cmd
+scripts\stop_marea_watchdog.cmd
+.venv-nautilus\Scripts\python.exe scripts\keep_marea_alive.py status
+```
+
+- **How it works:** one process (single-instance lock `_supervisor\watchdog.lock`)
+  checks every ~20 seconds whether the supervisor lock and pid identity are
+  really alive. If it is dead on two checks in a row, it starts MAREA through
+  `model_paper_supervisor.py start`; normal startup takes a few seconds, so it is
+  back within about a minute plus startup. While a `start`, `stop` or
+  `reset-account` is in progress it does nothing. A worker left without a
+  supervisor is handled by the supervisor's existing orphan verification (it is
+  replaced, or reported `blocked` and retried later); the watchdog never kills
+  processes.
+- **Deliberate stop wins:** `model_paper_supervisor.py stop` (and
+  `scripts\stop_model_paper.cmd`) writes the durable marker
+  `_supervisor\stop.intent` before stopping. While it exists the watchdog does
+  nothing, also across a watchdog restart. A successful `start` clears it. A
+  state root that was never started is left alone.
+- **Paused or ended accounts** stay paused or ended after a revival.
+- **Repeated failures** wait 20 s, 1 min, 2 min, 5 min, then at most 10 min
+  between attempts; the backoff resets after 5 stable minutes. It never gives
+  up and never loops fast.
+- **Fall log:** every fall is appended to
+  `_supervisor\falls.jsonl`: time detected, last heartbeat, supervisor and
+  worker pids, which were gone, result and revival time, plus processes created
+  in the 3 minutes before the last heartbeat (pid, parent pid, name, creation
+  time and only a script file name if present -- never full command lines or
+  environment). `model_paper_supervisor.py status` shows clearly when the
+  supervisor is dead, uses real worker process state instead of the saved one,
+  and shows whether the watchdog is running and the number of falls.
+- **Limits:** it does not survive a reboot; it is not a Windows service or
+  scheduled task. If the same thing kills the watchdog too, nothing revives
+  MAREA. It only revives a state root that has been started at least once.
+
 ## Closing (loss limits and flatten)
 
 The account shows `closing` until the position is really zero; only then is it

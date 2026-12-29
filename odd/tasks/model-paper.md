@@ -43,6 +43,7 @@ Paper only: no API keys, no testnet, no real orders.
   result within 0.5% of capital (account A) of the simulation on the same days. Counters for this
   are kept from the first day.
 - S11 Not switched on until the owner is told it is ready and says so.
+- **S14** A separate watchdog starts MAREA again if it dies on its own. It does not change how MAREA trades, never undoes a deliberate stop, and is not started by Windows. Every fall is logged with its time. `status` must not show a dead worker as running.
 
 ## Tasks
 
@@ -51,6 +52,7 @@ Paper only: no API keys, no testnet, no real orders.
 - [x] T3 Dry run on live data for several decisions, then report to the owner (S11) - route: parent - evidence: live runs with synthetic and real decisions, 2026-12-26; owner told, not switched on
 
 - [x] T4 Account B: 500 USDT at 2x with the minimum rule (S13) - route: worker, parent check - commit: the closing one of feat/marea-account-b
+- [ ] T5 (S14) watchdog; route: worker, independent verifier (process control); commit: pending
 
 ## Log
 
@@ -70,3 +72,4 @@ Paper only: no API keys, no testnet, no real orders.
   from +57.2 to +57.4%/yr on 2024-2026, drawdown 61.0 to 60.5%).
 - L3 Known before building (results/multi_signal/report/acct2.py): 250 USDT at 3x on 2024-2026 had a
   61% drawdown; about 5% of the changes are below Binance's minimum; largest exposure 2.2x of capital.
+- **L7** (2026-12-29) MAREA's supervisor and both workers vanished together at 21:35:35 UTC: no error, no stop request, no Windows reboot, cause unknown. Restarted by hand about 21:53 UTC, both accounts flat, no decision missed. Owner: «no lo apage». Asked whether to add a watchdog that restarts it, respects his own stop and does not start with Windows, he chose «Sí, agregalo (recomendado)».
