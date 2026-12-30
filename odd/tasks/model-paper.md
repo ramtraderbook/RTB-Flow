@@ -52,7 +52,7 @@ Paper only: no API keys, no testnet, no real orders.
 - [x] T3 Dry run on live data for several decisions, then report to the owner (S11) - route: parent - evidence: live runs with synthetic and real decisions, 2026-12-26; owner told, not switched on
 
 - [x] T4 Account B: 500 USDT at 2x with the minimum rule (S13) - route: worker, parent check - commit: the closing one of feat/marea-account-b
-- [ ] T5 (S14) watchdog; route: worker, independent verifier (process control); commit: pending
+- [x] T5 (S14) watchdog; route: worker, independent verifier (process control); commits: feat/marea-watchdog (closing one: order and options in one record)
 
 ## Log
 

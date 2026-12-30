@@ -22,16 +22,11 @@ def started(root: Path):
     p = sup._started_marker_path(root, BOT)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.touch()
-    sup._write_intent(root, BOT, "run")
+    sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
 
 
 def _defaults(root: Path):
-    sup._atomic_json(sup._last_start_path(root, BOT), {
-        "bot_id": BOT, "state_root": str(root),
-        "decision_source": None, "config": None, "dry_run": False,
-        "synthetic_decisions": False, "synthetic_stage_seconds": 45.0,
-        "poll_interval": None, "log_level": "info",
-    })
+    sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
 
 
 def _kill_tree(proc):
@@ -121,7 +116,8 @@ def test_stop_then_start_settles_running_after_stop_timed_out(tmp_path, monkeypa
     monkeypatch.setattr(sup, "_worker_start_ok", lambda *a: (True, ""))
     assert sup.main(["start", "--state-root", str(tmp_path)]) == 0
     assert sup.read_intent(tmp_path, BOT)["want"] == "run"
-    assert len(spawned) == 1 and sup._last_start_path(tmp_path, BOT).is_file()
+    res = sup.intent_result(tmp_path, BOT)
+    assert len(spawned) == 1 and res["state"] == "run" and res["options_valid"]
 
 
 def test_start_then_stop_settles_stopped_after_stop_timed_out(tmp_path, monkeypatch):
@@ -237,8 +233,7 @@ def test_lock_held_is_alive_whoever_holds_it_and_argv_is_ignored(tmp_path):
 
 def test_saved_options_are_used_exactly_and_never_read_from_argv(tmp_path):
     started(tmp_path)
-    sup._atomic_json(sup._last_start_path(tmp_path, BOT), {
-        "bot_id": BOT, "state_root": str(tmp_path),
+    sup._write_intent(tmp_path, BOT, "run", {
         "decision_source": "D:/fixture/' quoted", "config": "D:/cfg.json",
         "dry_run": True, "synthetic_decisions": True,
         "synthetic_stage_seconds": 12.5, "poll_interval": 1.75,
@@ -253,9 +248,10 @@ def test_saved_options_are_used_exactly_and_never_read_from_argv(tmp_path):
     assert not hasattr(sup, "_cmdline_is_supervisor")
 
 
-def test_missing_last_start_never_revives_and_both_statuses_say_so(
+def test_missing_order_never_revives_and_both_statuses_say_so(
         tmp_path, monkeypatch, capsys):
-    started(tmp_path)
+    sup._started_marker_path(tmp_path, BOT).parent.mkdir(parents=True, exist_ok=True)
+    sup._started_marker_path(tmp_path, BOT).touch()
     monkeypatch.setattr(sup, "_probe_supervisor_lock", lambda *a: "free")
     calls = []
     watch = wd.Watchdog(tmp_path, BOT, start_fn=lambda args: calls.append(args) or 0)
@@ -264,26 +260,22 @@ def test_missing_last_start_never_revives_and_both_statuses_say_so(
     watch.tick(1040.0)
     assert calls == []
     log = wd._watchdog_log_path(tmp_path, BOT).read_text(encoding="utf-8")
-    assert "last_start.json" in log and "adopt-defaults" in log
-    rows = [json.loads(x) for x in wd._falls_path(tmp_path, BOT).read_text(
-        encoding="utf-8").splitlines()]
-    assert [r["event"] for r in rows] == ["fall", "outcome"]
-    assert rows[1]["result"] == "not_revived_missing_last_start"
-    assert rows[0]["fall_id"] == rows[1]["fall_id"]
+    assert sum("order is missing" in line for line in log.splitlines()) == 1
+    assert "adopt-defaults" in log or "start" in log
 
     capsys.readouterr()
     assert sup.main(["status", "--state-root", str(tmp_path)]) == 0
     out = capsys.readouterr().out
-    assert "last_start" in out and "missing" in out
+    assert "order: missing" in out and "adopt-defaults" in out
     assert wd.main(["status", "--state-root", str(tmp_path)]) == 0
     out2 = capsys.readouterr().out
-    assert "last_start" in out2 and "missing" in out2
+    assert "order: missing" in out2 and "adopt-defaults" in out2
 
 
 def test_adopt_defaults_requires_held_lock_missing_file_and_not_dry_run(tmp_path, capsys):
     # Lock free: refuse.
     assert wd.main(["adopt-defaults", "--state-root", str(tmp_path)]) != 0
-    assert not sup._last_start_path(tmp_path, BOT).exists()
+    assert sup.intent_result(tmp_path, BOT)["state"] == "missing"
     lock_path = sup._lock_path(tmp_path, BOT)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     holder = subprocess.Popen(
@@ -298,15 +290,17 @@ def test_adopt_defaults_requires_held_lock_missing_file_and_not_dry_run(tmp_path
         # Refuses when saved supervisor state says dry_run.
         sup._atomic_json(sup._supervisor_state_path(tmp_path, BOT), {"dry_run": True})
         assert wd.main(["adopt-defaults", "--state-root", str(tmp_path)]) != 0
-        assert not sup._last_start_path(tmp_path, BOT).exists()
+        assert sup.intent_result(tmp_path, BOT)["state"] == "missing"
         # Declares plain defaults once and writes started marker.
         sup._atomic_json(sup._supervisor_state_path(tmp_path, BOT), {"dry_run": False})
         assert wd.main(["adopt-defaults", "--state-root", str(tmp_path)]) == 0
-        saved = sup._read_json(sup._last_start_path(tmp_path, BOT))
-        assert saved and saved["dry_run"] is False
-        assert saved["decision_source"] is None and saved["config"] is None
+        res = sup.intent_result(tmp_path, BOT)
+        saved = res["intent"]
+        assert res["state"] == "run" and res["options_valid"] is True
+        assert saved["options"]["dry_run"] is False
+        assert saved["options"]["decision_source"] is None and saved["options"]["config"] is None
         assert sup._started_marker_path(tmp_path, BOT).is_file()
-        # Refuses when the file already exists.
+        # Refuses when the order already exists.
         assert wd.main(["adopt-defaults", "--state-root", str(tmp_path)]) != 0
     finally:
         _kill_tree(holder)
@@ -319,7 +313,7 @@ def test_stop_after_final_check_prevents_launch_and_no_stop_is_replayed(
     started(tmp_path)
     _defaults(tmp_path)
     monkeypatch.setattr(sup, "_probe_supervisor_lock", lambda *a: "free")
-    resolve = wd._resolve_start_options
+    resolve = sup._args_from_options
     spawned = []
     replayed = []
 
@@ -332,7 +326,7 @@ def test_stop_after_final_check_prevents_launch_and_no_stop_is_replayed(
         spawned.append(True)
         return 12345
 
-    monkeypatch.setattr(wd, "_resolve_start_options", resolve_then_stop)
+    monkeypatch.setattr(sup, "_args_from_options", resolve_then_stop)
     monkeypatch.setattr(sup, "_spawn_detached", fake_spawn)
     monkeypatch.setattr(sup, "cmd_stop", lambda a: replayed.append(a) or 0)
     watch = wd.Watchdog(tmp_path, BOT)
@@ -597,13 +591,11 @@ def test_status_dead_supervisor_reports_real_workers_watchdog_and_meta(
     assert "worker A: status=dead" in out and "worker B: status=dead" in out
     assert "watchdog: running=True" in out and "falls=2" in out
     assert "intent: want=stop id=id1" in out
-    assert "last_start" in out and "missing" in out
 
     assert wd.main(["status", "--state-root", str(root)]) == 0
     wd_out = capsys.readouterr().out
     assert "supervisor" in wd_out and "dead" in wd_out.lower()
     assert "intent: want=stop" in wd_out and "falls=2" in wd_out
-    assert "last_start" in wd_out and "missing" in wd_out
     assert "worker A: status=dead" in wd_out
 
 

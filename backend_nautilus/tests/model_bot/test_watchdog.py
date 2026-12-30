@@ -38,13 +38,7 @@ def _make_started_root(tmp_path: Path, *, statuses=("running", "running")) -> Pa
         if status == "ended":
             payload["end_reason"] = "drawdown_end"
         (folder / "state.json").write_text(json.dumps(payload), encoding="utf-8")
-    sup._atomic_json(sup._last_start_path(root, BOT), {
-        "bot_id": BOT, "state_root": str(root),
-        "decision_source": None, "config": None, "dry_run": False,
-        "synthetic_decisions": False, "synthetic_stage_seconds": 45.0,
-        "poll_interval": None, "log_level": "info",
-    })
-    sup._write_intent(root, BOT, "run")
+    sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
     return root
 
 
@@ -93,7 +87,7 @@ def test_fall_revives_with_same_state_root_after_two_dead_checks(tmp_path, monke
 
 def test_watchdog_start_path_never_writes_intent(tmp_path, monkeypatch):
     root = _make_started_root(tmp_path)
-    sup._write_intent(root, BOT, "run")
+    sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
     before = sup.read_intent(root, BOT)
     seen = {}
 
@@ -196,12 +190,15 @@ def test_surviving_orphan_worker_is_handled_by_supervisor_path(tmp_path, monkeyp
 def test_blocked_orphan_is_logged_and_watchdog_waits(tmp_path, monkeypatch):
     root = _make_started_root(tmp_path)
     monkeypatch.setattr(sup, "_probe_supervisor_lock", lambda r, b: "free")
+    monkeypatch.setattr(sup, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(sup, "_supervisor_liveness", lambda r, b: {
+        "state": "alive", "alive": True, "locked": True, "pid": 4242, "detail": "alive"})
     calls = []
 
     def start(args):
         calls.append(args)
         sup._atomic_json(sup._supervisor_state_path(root, BOT), {
-            "accounts": {"B": {"status": "blocked"}}})
+            "pid": 4242, "accounts": {"B": {"status": "blocked"}}})
         return 1
 
     w = wd.Watchdog(root, BOT, start_fn=start)
@@ -247,6 +244,6 @@ def test_watchdog_status_json_is_tolerant(tmp_path, capsys):
     (sup_dir / "intent.json").write_text("{broken", encoding="utf-8")
     assert wd.main(["status", "--state-root", str(root), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    for key in ("running", "falls", "supervisor", "intent", "last_start_missing"):
+    for key in ("running", "falls", "supervisor", "intent"):
         assert key in payload
-    assert payload["last_start_missing"] is True
+    assert payload["intent"]["state"] == "unreadable"

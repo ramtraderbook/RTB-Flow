@@ -203,9 +203,64 @@ def _intent_path(state_root: Path, bot_id: str) -> Path:
     return _supervisor_dir(state_root, bot_id) / "intent.json"
 
 
+INTENT_OPTION_FIELDS = ("decision_source", "config", "dry_run", "synthetic_decisions",
+                        "synthetic_stage_seconds", "poll_interval", "log_level")
+
+
+def _validate_intent_options(options) -> tuple[dict | None, str | None]:
+    if not isinstance(options, dict):
+        return None, "options missing or not an object"
+    if not all(key in options for key in INTENT_OPTION_FIELDS):
+        return None, "launch options are incomplete"
+    decision_source = options.get("decision_source")
+    config = options.get("config")
+    dry_run = options.get("dry_run")
+    synthetic = options.get("synthetic_decisions")
+    stage = options.get("synthetic_stage_seconds")
+    poll = options.get("poll_interval")
+    log_level = options.get("log_level")
+    if not (decision_source is None or isinstance(decision_source, str)):
+        return None, "decision_source is invalid"
+    if not (config is None or isinstance(config, str)):
+        return None, "config is invalid"
+    if not isinstance(dry_run, bool) or not isinstance(synthetic, bool):
+        return None, "dry_run/synthetic flags are invalid"
+    if isinstance(stage, bool) or not isinstance(stage, (int, float)):
+        return None, "synthetic_stage_seconds is invalid"
+    if not (poll is None or (not isinstance(poll, bool) and isinstance(poll, (int, float)))):
+        return None, "poll_interval is invalid"
+    if not isinstance(log_level, str):
+        return None, "log_level is invalid"
+    return {"decision_source": decision_source, "config": config, "dry_run": dry_run,
+            "synthetic_decisions": synthetic, "synthetic_stage_seconds": float(stage),
+            "poll_interval": float(poll) if poll is not None else None,
+            "log_level": log_level}, None
+
+
+def _options_dict_from_args(args) -> dict:
+    return {"decision_source": args.decision_source, "config": args.config,
+            "dry_run": bool(args.dry_run),
+            "synthetic_decisions": bool(args.synthetic_decisions),
+            "synthetic_stage_seconds": float(args.synthetic_stage_seconds),
+            "poll_interval": (float(args.poll_interval)
+                              if args.poll_interval is not None else None),
+            "log_level": str(args.log_level)}
+
+
+def _args_from_options(state_root: Path, bot_id: str, options: dict) -> argparse.Namespace:
+    return argparse.Namespace(state_root=str(state_root), bot_id=bot_id,
+                              decision_source=options.get("decision_source"),
+                              config=options.get("config"),
+                              dry_run=bool(options.get("dry_run")),
+                              synthetic_decisions=bool(options.get("synthetic_decisions")),
+                              synthetic_stage_seconds=float(options.get("synthetic_stage_seconds")),
+                              poll_interval=options.get("poll_interval"),
+                              log_level=str(options.get("log_level")))
+
+
 def intent_result(state_root: Path, bot_id: str, *, retries: int = 1,
                   delay: float = INTENT_RETRY_DELAY_S) -> dict:
-    """Read the owner intent with four certain results: run, stop, missing, unreadable."""
+    """Read the owner record once: run/stop, with four certain read results."""
     path = _intent_path(state_root, bot_id)
     attempts = max(1, int(retries))
     detail = None
@@ -213,7 +268,9 @@ def intent_result(state_root: Path, bot_id: str, *, retries: int = 1,
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
-            return {"state": "missing", "intent": None, "detail": "missing", "path": str(path)}
+            return {"state": "missing", "intent": None, "detail": "missing",
+                    "path": str(path), "options": None, "options_valid": False,
+                    "options_error": "order is missing"}
         except OSError as exc:
             detail = str(exc)
         else:
@@ -225,13 +282,24 @@ def intent_result(state_root: Path, bot_id: str, *, retries: int = 1,
                 if (isinstance(data, dict) and data.get("want") in ("run", "stop")
                         and isinstance(data.get("id"), str) and data.get("id")
                         and isinstance(data.get("ts_ms"), (int, float))):
-                    return {"state": data["want"], "intent": data, "detail": None,
-                            "path": str(path)}
+                    if data["want"] == "run":
+                        options, err = _validate_intent_options(data.get("options"))
+                        if options is None:
+                            return {"state": "run", "intent": data, "detail": err,
+                                    "path": str(path), "options": None,
+                                    "options_valid": False, "options_error": err}
+                        return {"state": "run", "intent": data, "detail": None,
+                                "path": str(path), "options": options,
+                                "options_valid": True, "options_error": None}
+                    return {"state": "stop", "intent": data, "detail": None,
+                            "path": str(path), "options": None,
+                            "options_valid": True, "options_error": None}
                 detail = "invalid owner intent shape or value"
         if attempt + 1 < attempts:
             time.sleep(delay)
     return {"state": "unreadable", "intent": None, "detail": detail or "unreadable",
-            "path": str(path)}
+            "path": str(path), "options": None, "options_valid": False,
+            "options_error": detail or "unreadable"}
 
 
 def read_intent(state_root: Path, bot_id: str) -> dict | None:
@@ -247,10 +315,19 @@ def _intent_want(state_root: Path, bot_id: str) -> str | None:
 def intent_info(state_root: Path, bot_id: str) -> dict:
     result = intent_result(state_root, bot_id)
     data = result["intent"] or {}
-    return {"present": result["state"] != "missing", "state": result["state"],
+    state = result["state"]
+    order_issue = None
+    if state == "missing":
+        order_issue = "missing"
+    elif state == "run" and not result.get("options_valid"):
+        order_issue = "run without valid launch options"
+    return {"present": state != "missing", "state": state,
             "want": data.get("want"), "id": data.get("id"),
             "ts_ms": data.get("ts_ms"),
-            "unreadable": result["state"] == "unreadable",
+            "options_valid": bool(result.get("options_valid")),
+            "options_error": result.get("options_error"),
+            "order_issue": order_issue,
+            "unreadable": state == "unreadable",
             "detail": result["detail"]}
 
 
@@ -269,12 +346,18 @@ def _atomic_json_retry(path: Path, payload: dict, *, attempts: int = 3,
         raise last
 
 
-def _write_intent(state_root: Path, bot_id: str, want: str) -> str:
-    ident = uuid.uuid4().hex
-    _atomic_json_retry(_intent_path(state_root, bot_id), {
-        "want": want, "id": ident, "ts_ms": int(time.time() * 1000),
-    })
-    return ident
+def _write_intent(state_root: Path, bot_id: str, want: str, options: dict | None = None) -> str:
+    if want not in ("run", "stop"):
+        raise ValueError(f"invalid owner intent: {want!r}")
+    record: dict = {"want": want, "id": uuid.uuid4().hex,
+                    "ts_ms": int(time.time() * 1000)}
+    if want == "run":
+        valid, err = _validate_intent_options(options)
+        if valid is None:
+            raise ValueError(err or "invalid launch options")
+        record["options"] = valid
+    _atomic_json_retry(_intent_path(state_root, bot_id), record)
+    return record["id"]
 
 
 def _operation_lock_path(state_root: Path, bot_id: str) -> Path:
@@ -283,10 +366,6 @@ def _operation_lock_path(state_root: Path, bot_id: str) -> Path:
 
 def _started_marker_path(state_root: Path, bot_id: str) -> Path:
     return _supervisor_dir(state_root, bot_id) / "started.marker"
-
-
-def _last_start_path(state_root: Path, bot_id: str) -> Path:
-    return _supervisor_dir(state_root, bot_id) / "last_start.json"
 
 
 def _acquire_operation_lock(state_root: Path, bot_id: str, timeout: float):
@@ -718,23 +797,28 @@ def _run_supervisor(args) -> int:
 
     try:
         startup_intent = intent_result(state_root, bot_id, retries=INTENT_RETRIES)
-        if startup_intent["state"] not in ("run", "stop"):
-            logger.error("%s cannot verify owner intent (%s); not starting workers",
-                         DISPLAY_NAME, startup_intent["detail"])
-            print(f"{DISPLAY_NAME}: cannot verify owner intent ({startup_intent['detail']}); "
+        startup_ok = (startup_intent["state"] == "stop" or
+                      (startup_intent["state"] == "run" and startup_intent.get("options_valid")))
+        if not startup_ok:
+            why = startup_intent["detail"] or startup_intent.get("options_error") or "not run"
+            logger.error("%s cannot verify owner order/options (%s); not starting workers",
+                         DISPLAY_NAME, why)
+            print(f"{DISPLAY_NAME}: cannot verify owner order/options ({why}); "
                   "not starting workers", file=sys.stderr)
             return 1
         while True:
             now = time.time()
             result = intent_result(state_root, bot_id, retries=2)
-            allow_spawn = result["state"] == "run"
-            if result["state"] == "run":
+            run_ok = result["state"] == "run" and bool(result.get("options_valid"))
+            allow_spawn = run_ok
+            if run_ok:
                 stop_requested = not running
             elif result["state"] == "stop":
                 stop_requested = True
             else:
-                # Missing/unreadable keeps a running supervisor unchanged, but never
-                # starts new workers; an explicit legacy stop request still stops it.
+                # Missing/unreadable/invalid options keeps a running supervisor
+                # unchanged, but never starts new workers; an explicit legacy stop
+                # request still stops it.
                 stop_requested = stop_path.is_file() or not running
             if stop_seen_at is not None:
                 # Once shutdown has begun it always finishes; a later start waits.
@@ -821,18 +905,33 @@ def _read_account_state(state_root: Path, bot_id: str, account: str) -> dict | N
     return _read_json(_account_dir(state_root, bot_id, account) / "state.json")
 
 
-def _worker_start_ok(state_root: Path, bot_id: str, account: str) -> tuple[bool, str]:
-    """True only when the CURRENT supervisor owns a live worker with a new heartbeat."""
+def _current_supervisor_state(state_root: Path, bot_id: str) -> dict | None:
+    """Supervisor state only when written by the current live lock holder."""
     saved = _read_json(_supervisor_state_path(state_root, bot_id))
-    if not isinstance(saved, dict):
-        return False, "supervisor state unreadable"
+    if not isinstance(saved, dict) or saved.get("stopped"):
+        return None
+    saved_pid = saved.get("pid")
+    if not saved_pid:
+        return None
+    try:
+        if not _pid_alive(int(saved_pid)):
+            return None
+    except (TypeError, ValueError):
+        return None
     live = _supervisor_liveness(state_root, bot_id)
     if live.get("state") != "alive":
-        return False, "supervisor not alive"
-    saved_pid = saved.get("pid")
+        return None
     live_pid = live.get("pid")
-    if saved_pid and live_pid and int(saved_pid) != int(live_pid):
-        return False, "state is from another supervisor"
+    if live_pid is not None and int(saved_pid) != int(live_pid):
+        return None
+    return saved
+
+
+def _worker_start_ok(state_root: Path, bot_id: str, account: str) -> tuple[bool, str]:
+    """True only when the CURRENT supervisor owns a live worker with a new heartbeat."""
+    saved = _current_supervisor_state(state_root, bot_id)
+    if not isinstance(saved, dict):
+        return False, "supervisor state is not from the current supervisor"
     accounts = saved.get("accounts")
     acc = accounts.get(account) if isinstance(accounts, dict) else None
     if not isinstance(acc, dict) or acc.get("status") != "running" or not acc.get("pid"):
@@ -862,7 +961,8 @@ def _worker_start_ok(state_root: Path, bot_id: str, account: str) -> tuple[bool,
 
 
 def cmd_start(args, *, _operation_lock_held: bool = False,
-              write_intent: bool = True, abort_check=None) -> int:
+              write_intent: bool = True, abort_check=None,
+              _intent_snapshot: dict | None = None) -> int:
     state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
     bot_id = args.bot_id
     dry_run = bool(args.dry_run)
@@ -887,10 +987,10 @@ def cmd_start(args, *, _operation_lock_held: bool = False,
                 pass
     if write_intent:
         try:
-            _write_intent(state_root, bot_id, "run")
+            _write_intent(state_root, bot_id, "run", _options_dict_from_args(args))
         except Exception as exc:
-            print(f"{DISPLAY_NAME}: cannot record the start intent ({exc}); nothing launched",
-                  file=sys.stderr)
+            print(f"{DISPLAY_NAME}: cannot record the start order and launch options ({exc}); "
+                  "nothing launched", file=sys.stderr)
             return 1
     op_lock = None
     if not _operation_lock_held:
@@ -901,18 +1001,31 @@ def cmd_start(args, *, _operation_lock_held: bool = False,
             return 1
     try:
         return _cmd_start_under_lock(args, state_root, bot_id, dry_run,
-                                     write_intent, abort_check)
+                                     write_intent, abort_check,
+                                     _intent_snapshot=_intent_snapshot)
     finally:
         if op_lock is not None:
             op_lock.release()
 
 
 def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
-                          owner_start: bool, abort_check=None) -> int:
-    start_intent = intent_result(state_root, bot_id, retries=INTENT_RETRIES)
+                          owner_start: bool, abort_check=None,
+                          _intent_snapshot: dict | None = None) -> int:
+    start_intent = (_intent_snapshot if _intent_snapshot is not None
+                    else intent_result(state_root, bot_id, retries=INTENT_RETRIES))
+    if start_intent["state"] == "stop":
+        print(f"{DISPLAY_NAME}: start cancelled by a newer stop; nothing launched",
+              file=sys.stderr)
+        return 1
+    if start_intent["state"] == "run" and not start_intent.get("options_valid"):
+        print(f"{DISPLAY_NAME}: cannot start: run order has no valid launch options "
+              f"({start_intent.get('options_error')}); nothing launched. "
+              "Run start or keep_marea_alive.py adopt-defaults.", file=sys.stderr)
+        return 1
     if start_intent["state"] != "run":
-        print(f"{DISPLAY_NAME}: cannot start: owner intent is {start_intent['state']} "
-              f"({start_intent['detail'] or 'not run'}); nothing launched", file=sys.stderr)
+        print(f"{DISPLAY_NAME}: cannot start: owner order is {start_intent['state']} "
+              f"({start_intent['detail'] or 'missing'}); nothing launched. "
+              "Run keep_marea_alive.py adopt-defaults or start.", file=sys.stderr)
         return 1
     if abort_check is not None:
         try:
@@ -943,25 +1056,24 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
                 return 1
             print(f"{DISPLAY_NAME}: supervisor already running (bot_id={bot_id})")
             return 0
+    args = _args_from_options(state_root, bot_id, start_intent["options"])
+    dry_run = bool(args.dry_run)
+    current_check = intent_result(state_root, bot_id, retries=2)
+    if current_check["state"] == "stop":
+        print(f"{DISPLAY_NAME}: start cancelled by a newer stop; nothing launched",
+              file=sys.stderr)
+        return 1
+    if current_check["state"] != "run" or not current_check.get("options_valid"):
+        why = current_check.get("detail") or current_check.get("options_error") or current_check["state"]
+        print(f"{DISPLAY_NAME}: cannot start: owner order changed ({why}); nothing launched. "
+              "Run keep_marea_alive.py adopt-defaults or start.", file=sys.stderr)
+        return 1
+    if current_check["intent"].get("id") != start_intent["intent"].get("id"):
+        print(f"{DISPLAY_NAME}: start cancelled: owner order changed; nothing launched",
+              file=sys.stderr)
+        return 1
     sup_dir = _supervisor_dir(state_root, bot_id)
     sup_dir.mkdir(parents=True, exist_ok=True)
-    if owner_start:
-        try:
-            _atomic_json_retry(_last_start_path(state_root, bot_id), {
-                "bot_id": bot_id,
-                "state_root": str(state_root),
-                "decision_source": args.decision_source,
-                "config": args.config,
-                "dry_run": dry_run,
-                "synthetic_decisions": bool(args.synthetic_decisions),
-                "synthetic_stage_seconds": float(args.synthetic_stage_seconds),
-                "poll_interval": args.poll_interval,
-                "log_level": str(args.log_level),
-            })
-        except OSError as exc:
-            print(f"{DISPLAY_NAME}: cannot save launch options in last_start.json "
-                  f"({exc}); nothing launched", file=sys.stderr)
-            return 1
     try:
         _stop_file(state_root, bot_id).unlink(missing_ok=True)
     except OSError:
@@ -991,6 +1103,7 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
     deadline = time.time() + START_TIMEOUT_S
     silent: list[str] = list(ACCOUNT_IDS)
     silent_reasons: dict[str, str] = {}
+    cancelled = False
     while time.time() < deadline:
         silent = []
         silent_reasons = {}
@@ -1009,7 +1122,11 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
                     return 97
             except Exception:
                 pass
-        saved_now = _read_json(_supervisor_state_path(state_root, bot_id))
+        current_intent = intent_result(state_root, bot_id, retries=2)
+        if current_intent["state"] == "stop":
+            cancelled = True
+            break
+        saved_now = _current_supervisor_state(state_root, bot_id)
         accounts_now = saved_now.get("accounts") if isinstance(saved_now, dict) else None
         if isinstance(accounts_now, dict) and any(
                 isinstance(v, dict) and v.get("status") == "blocked"
@@ -1018,11 +1135,17 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
         # A dead launcher pid does not mean failure: the supervisor may still be
         # starting (and a newer stop intent ends the wait promptly).
         if not _pid_alive(pid) and not _is_locked(_lock_path(state_root, bot_id)) \
-                and intent_result(state_root, bot_id)["state"] == "stop":
+                and current_intent["state"] == "stop":
+            cancelled = True
             break
         time.sleep(0.2)
     if silent:
-        saved_now = _read_json(_supervisor_state_path(state_root, bot_id))
+        final_intent = intent_result(state_root, bot_id, retries=2)
+        if cancelled or final_intent["state"] == "stop":
+            print(f"{DISPLAY_NAME}: start cancelled by a newer stop; nothing launched",
+                  file=sys.stderr)
+            return 1
+        saved_now = _current_supervisor_state(state_root, bot_id)
         accounts_now = saved_now.get("accounts") if isinstance(saved_now, dict) else None
         partial = isinstance(accounts_now, dict) and bool(accounts_now)
         for account in silent:
@@ -1155,7 +1278,6 @@ def cmd_status(args) -> int:
         "alive" if liveness.get("alive") else "dead")
     locked = live_state == "alive"
     intent = intent_info(state_root, bot_id)
-    last_start_missing = not _last_start_path(state_root, bot_id).is_file()
     try:
         from scripts import keep_marea_alive as watchdog_mod
 
@@ -1212,7 +1334,6 @@ def cmd_status(args) -> int:
         "dry_run": bool(sup.get("dry_run")),
         "state_root": str(state_root),
         "intent": intent,
-        "last_start_missing": bool(last_start_missing),
         "watchdog_running": bool(wd_info.get("running")),
         "watchdog": wd_info,
         "falls": int(falls),
@@ -1251,14 +1372,15 @@ def cmd_status(args) -> int:
             f"  intent: want={intent.get('want')} id={intent.get('id')} "
             f"state={intent.get('state')}"
         )
+        if intent.get("order_issue") == "missing":
+            print("  order: missing (run keep_marea_alive.py adopt-defaults or start)")
+        elif intent.get("order_issue") == "run without valid launch options":
+            print(f"  order: run without valid launch options ({intent.get('options_error')}); "
+                  "not started (run start or keep_marea_alive.py adopt-defaults)")
         print(
             f"  watchdog: running={bool(wd_info.get('running'))} "
             f"pid={wd_info.get('pid')} falls={int(falls)}"
         )
-        if last_start_missing:
-            print("  last_start: missing (run keep_marea_alive.py adopt-defaults)")
-        else:
-            print("  last_start: present")
     return 0
 
 

@@ -92,12 +92,16 @@ scripts\stop_marea_watchdog.cmd
 .venv-nautilus\Scripts\python.exe scripts\keep_marea_alive.py adopt-defaults
 ```
 
-- **Owner intent (last order wins):** `_supervisor\intent.json` is written
-  atomically with `want` (`run` or `stop`), a unique id and time. Reading it has
-  four certain results: `run`, `stop`, `missing`, `unreadable` (share-denied,
-  corrupt or invalid). Only `start` writes `run` and only `stop` writes `stop`,
-  each as its first action before waiting for any lock. If `start` cannot write
-  it, or cannot save `last_start.json` before launch, `start` fails clearly and
+- **Owner intent (last order wins):** `_supervisor\intent.json` is the single
+  atomic owner record: `start` writes `{want: run, id, ts_ms, options}` in one
+  write; a `stop` record needs no options. The record is the only source of
+  launch options (there is no `last_start.json`); a revival uses the options
+  from the same record it reads with the order, never process command lines or
+  a second file. Reading it has four certain results: `run`, `stop`, `missing`,
+  `unreadable` (share-denied, corrupt or invalid); a `run` without valid
+  options is also never started. Only `start` writes `run` and only `stop`
+  writes `stop`, each as its first action before waiting for any lock. If the
+  one write fails, the previous record stays whole, `start` fails clearly and
   launches nothing. If `stop` cannot record the intent, it retries briefly,
   still sends the legacy stop request so MAREA stops, and returns non-zero
   saying the order was not recorded and the watchdog could start it again.
@@ -105,15 +109,16 @@ scripts\stop_marea_watchdog.cmd
   different id; an unreadable intent keeps it waiting and truthful at timeout.
   The supervisor obeys the intent before launching workers and on every loop;
   missing or unreadable keeps an already running supervisor unchanged, while
-  the watchdog and a revival launch workers only on a certain `run` (an
-  unreadable intent is retried briefly, no action, logged once per change and
-  shown in status). `adopt-defaults` writes `run` only when the intent is
-  missing, never over an existing file. Once shutdown has begun the supervisor
-  always finishes it and exits; a later `start` waits for the lock and launches
-  a fresh supervisor. A blocked account or an orphan heartbeat makes a start
-  `partial` (non-zero, never `revived`), and a start succeeds only when both
-  workers are owned by the current supervisor with heartbeats newer than their
-  start.
+  the watchdog and a revival launch workers only on a certain `run` with valid
+  options. The watchdog logs once when the order is missing, and once per
+  change for unreadable or run without valid options. A waiting `start`
+  overtaken by a newer stop says "cancelled by a newer stop", not `partial`.
+  Once shutdown has begun the supervisor always finishes it and exits; a later
+  `start` waits for the lock and launches a fresh supervisor. A blocked account
+  or an orphan heartbeat makes a start `partial` (non-zero, never `revived`),
+  ignoring any `supervisor_state` snapshot not written by the current
+  supervisor; a start succeeds only when both workers are owned by the current
+  supervisor with heartbeats newer than their start.
 - **How the watchdog decides:** one process (single-instance lock
   `_supervisor\watchdog.lock`) loops about every 20 seconds on a monotonic
   clock. It does nothing when the intent is `stop` or `missing`, or the state
@@ -129,16 +134,16 @@ scripts\stop_marea_watchdog.cmd
   later). A transient access-denied/read error on a worker keeps its pid record,
   reports `blocked` and retries on the normal schedule; the record is removed
   only when the process is certainly gone or certainly another one.
-- **Launch options:** the owner's `start` saves its exact options durably in
-  `_supervisor\last_start.json` before launching; a revival uses exactly those,
-  never process command lines. If `last_start.json` is missing (MAREA started by
-  an older version), the watchdog does not revive and says so in its log and in
-  both `status` commands. In that case, if the running MAREA was started with
-  plain defaults and the intent is still missing, the owner runs
-  `keep_marea_alive.py adopt-defaults`: it writes `run`, `last_start.json` with
-  the defaults and the started marker only while MAREA's lock is held, and
-  refuses if the saved supervisor state says `dry_run` or if an intent already
-  exists.
+- **Launch options:** the one `intent.json` run record carries the exact
+  launch options; `start` and a revival use only those options. The file is
+  never separate from the order, so a refused or failed start leaves the
+  previous record whole. If the order is missing (MAREA started by an older
+  version) or is a run without valid options, the watchdog does not revive,
+  says so in its log and in both `status` commands, and suggests `start` or
+  `adopt-defaults`. If the running MAREA was started with plain defaults, the
+  owner runs `keep_marea_alive.py adopt-defaults`: it writes `run` plus the
+  plain default options in that one record only while the order is missing,
+  MAREA's lock is held and the saved supervisor state does not say `dry_run`.
 - **Backoff:** repeated failed attempts wait 20 s, 1, 2, 5, then at most 10
   minutes; the next attempt is set before trying (a start or log failure
   cannot skip it) and resets after 5 stable minutes. Paused or ended accounts
@@ -163,10 +168,11 @@ scripts\stop_marea_watchdog.cmd
 - **Truthful status:** both status commands report the supervisor by its lock
   (`alive`, `dead`, or `cannot verify`), workers by their real process state
   (including `blocked` when a worker cannot be read, tolerating malformed files
-  without a traceback), the intent (including `missing`/`unreadable`), whether
-  the watchdog is running, the fall count and whether `last_start.json` is
-  missing. A live supervisor with a dead worker shows that worker as `dead`.
-  Healthy worker lines keep their existing format.
+  without a traceback), the intent (including `missing`/`unreadable`), the
+  order state (order missing, or run without valid launch options, with the
+  advice to run `start` or `adopt-defaults`), whether the watchdog is running
+  and the fall count. A live supervisor with a dead worker shows that worker as
+  `dead`. Healthy worker lines keep their existing format.
 - **Limits:** it does not survive a reboot; it is not a Windows service or
   scheduled task. If the same thing kills the watchdog too, nothing revives
   MAREA. It only revives a state root that has been started at least once.

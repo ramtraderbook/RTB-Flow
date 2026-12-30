@@ -117,18 +117,12 @@ def _capture_fall(state_root, bot_id, now):
             "supervisor_pid": sup_pid, "worker_pids": worker_pids, "workers": workers, "gone": gone,
             "processes_created_before_heartbeat": _recent_processes(last_ms)}
 def _resolve_start_options(state_root, bot_id):
-    saved = sup._read_json(sup._last_start_path(Path(state_root), bot_id))
-    if not isinstance(saved, dict) or not saved: return None
-    try:
-        stage = float(saved.get("synthetic_stage_seconds", 45.0)); poll = saved.get("poll_interval")
-        poll = float(poll) if poll is not None else None
-    except (TypeError, ValueError): return None
-    return argparse.Namespace(state_root=str(state_root), bot_id=bot_id, decision_source=saved.get("decision_source"),
-        config=saved.get("config"), dry_run=bool(saved.get("dry_run", False)), synthetic_decisions=bool(saved.get("synthetic_decisions", False)),
-        synthetic_stage_seconds=stage, poll_interval=poll, log_level=str(saved.get("log_level", "info")))
+    result = sup.intent_result(Path(state_root), bot_id)
+    if result["state"] != "run" or not result.get("options_valid"): return None
+    return sup._args_from_options(Path(state_root), bot_id, result["options"])
 def _build_start_args(state_root, bot_id):
     args = _resolve_start_options(Path(state_root), bot_id)
-    if args is None: raise FileNotFoundError("last_start.json is missing or unreadable")
+    if args is None: raise FileNotFoundError("owner order is missing or is a run without valid launch options")
     return args
 class Watchdog:
     def __init__(self, state_root, bot_id, *, interval=DEFAULT_INTERVAL_S, start_fn=None, clock=None, wall_clock=None, stop_check=None):
@@ -139,22 +133,51 @@ class Watchdog:
         self.dead_checks = self.fall_attempt = self.backoff_index = 0
         self.alive_since = self.active_fall = self._last_mono = None
         self.next_attempt = 0.0; self.missing_noted = self._unknown_logged = False
-        self._intent_unreadable_logged = False
+        self._intent_unreadable_logged = self._intent_missing_logged = self._intent_invalid_logged = False
     def _reset_for_stop(self):
         self.dead_checks = self.fall_attempt = self.backoff_index = 0; self.alive_since = self.active_fall = None
         self.next_attempt = 0.0; self.missing_noted = self._unknown_logged = False
-        self._intent_unreadable_logged = False
-    def _start(self, args):
+        self._intent_unreadable_logged = self._intent_missing_logged = self._intent_invalid_logged = False
+    def _start(self, args, snapshot=None):
         if self._start_fn is not None: return int(self._start_fn(args))
-        return int(sup.cmd_start(args, _operation_lock_held=True, write_intent=False, abort_check=self._stop_check))
+        return int(sup.cmd_start(args, _operation_lock_held=True, write_intent=False,
+                                 abort_check=self._stop_check, _intent_snapshot=snapshot))
     def _outcome_result(self, rc):
         if rc == 0: return "revived"
         if rc == 2: return "partial"
-        saved = sup._read_json(sup._supervisor_state_path(self.state_root, self.bot_id))
+        saved = sup._current_supervisor_state(self.state_root, self.bot_id)
         accounts = saved.get("accounts") if isinstance(saved, dict) else None
         if isinstance(accounts, dict) and any(isinstance(i, dict) and i.get("status") == "blocked" for i in accounts.values()):
             return "partial"
         return f"failed_rc_{rc}"
+    def _handle_order(self, ire):
+        if ire["state"] == "stop":
+            self._reset_for_stop(); return False
+        if ire["state"] == "unreadable":
+            self._intent_missing_logged = self._intent_invalid_logged = False
+            if not self._intent_unreadable_logged:
+                self._intent_unreadable_logged = True
+                _safe_log("%s watchdog: owner intent unreadable (%s); no action",
+                          DISPLAY_NAME, ire["detail"], path=self.log_path)
+            return False
+        if ire["state"] == "missing":
+            self._intent_unreadable_logged = self._intent_invalid_logged = False
+            if not self._intent_missing_logged:
+                self._intent_missing_logged = True
+                _safe_log("%s watchdog: owner order is missing; not reviving. "
+                          "Run keep_marea_alive.py adopt-defaults or start.",
+                          DISPLAY_NAME, path=self.log_path)
+            return False
+        if not ire.get("options_valid"):
+            self._intent_unreadable_logged = self._intent_missing_logged = False
+            if not self._intent_invalid_logged:
+                self._intent_invalid_logged = True
+                _safe_log("%s watchdog: owner run order has no valid launch options (%s); "
+                          "not reviving. Run start or keep_marea_alive.py adopt-defaults.",
+                          DISPLAY_NAME, ire.get("options_error"), path=self.log_path, level="ERROR")
+            return False
+        self._intent_unreadable_logged = self._intent_missing_logged = self._intent_invalid_logged = False
+        return True
     def _append_outcome(self, attempt, result, finished, rc):
         _safe_append(_falls_path(self.state_root, self.bot_id), {
             "fall_id": self.active_fall["fall_id"], "event": "outcome", "attempt": attempt,
@@ -169,17 +192,7 @@ class Watchdog:
             wall = float(now) if float(now) > 1_000_000_000 else wall_start
         self._last_mono = mono
         ire = sup.intent_result(self.state_root, self.bot_id, retries=sup.INTENT_RETRIES)
-        if ire["state"] == "stop": return self._reset_for_stop()
-        if ire["state"] == "unreadable":
-            if not self._intent_unreadable_logged:
-                self._intent_unreadable_logged = True
-                _safe_log("%s watchdog: owner intent unreadable (%s); no action",
-                          DISPLAY_NAME, ire["detail"], path=self.log_path)
-            return
-        if ire["state"] != "run":
-            self._intent_unreadable_logged = False
-            return
-        self._intent_unreadable_logged = False
+        if not self._handle_order(ire): return
         if not _ever_started(self.state_root, self.bot_id): self.dead_checks, self._unknown_logged = 0, False; return
         if self._stop_check is not None:
             try:
@@ -192,13 +205,7 @@ class Watchdog:
         attempted, rc = False, 1
         try:
             ire2 = sup.intent_result(self.state_root, self.bot_id, retries=sup.INTENT_RETRIES)
-            if ire2["state"] == "stop": return self._reset_for_stop()
-            if ire2["state"] != "run":
-                if ire2["state"] == "unreadable" and not self._intent_unreadable_logged:
-                    self._intent_unreadable_logged = True
-                    _safe_log("%s watchdog: owner intent unreadable (%s); no action",
-                              DISPLAY_NAME, ire2["detail"], path=self.log_path)
-                return
+            if not self._handle_order(ire2): return
             if not _ever_started(self.state_root, self.bot_id):
                 self.dead_checks = 0; return
             probe = sup._probe_supervisor_lock(self.state_root, self.bot_id)
@@ -223,20 +230,12 @@ class Watchdog:
                         "workers": {}, "gone": ["supervisor"], "processes_created_before_heartbeat": []}
                 self.fall_attempt, self.missing_noted = 0, False
                 confirmed = dict(self.active_fall); confirmed["event"] = "fall"; _safe_append(_falls_path(self.state_root, self.bot_id), confirmed)
-            args = _resolve_start_options(self.state_root, self.bot_id)
-            if args is None:
-                if not self.missing_noted:
-                    self.missing_noted = True
-                    _safe_log("%s watchdog: MAREA fell but last_start.json is missing or unreadable; "
-                              "not reviving. Run keep_marea_alive.py adopt-defaults if MAREA was started "
-                              "with plain options.", DISPLAY_NAME, path=self.log_path, level="ERROR")
-                    self._append_outcome(0, "not_revived_missing_last_start", wall, 1)
-                return
+            args = sup._args_from_options(self.state_root, self.bot_id, ire2["options"])
             if mono < self.next_attempt: return
             self.next_attempt = mono + BACKOFF_S[min(self.backoff_index, len(BACKOFF_S) - 1)]
             self.backoff_index = min(self.backoff_index + 1, len(BACKOFF_S) - 1)
             attempted = True
-            try: rc = self._start(args)
+            try: rc = self._start(args, snapshot=ire2)
             except Exception: _safe_log("MAREA watchdog start failed", path=self.log_path, level="ERROR"); rc = 99
         finally: op_lock.release()
         if not attempted: return
@@ -312,18 +311,15 @@ def _cmd_adopt_defaults(args):
     if probe != "held":
         detail = "cannot verify supervisor lock" if probe == "error" else "MAREA's supervisor lock is not held"
         print(f"{DISPLAY_NAME}: adopt-defaults refused: {detail}", file=sys.stderr); return 1
-    path = sup._last_start_path(state_root, bot_id)
-    if path.exists(): print(f"{DISPLAY_NAME}: adopt-defaults refused: last_start.json already exists", file=sys.stderr); return 1
     ire = sup.intent_result(state_root, bot_id, retries=sup.INTENT_RETRIES)
     if ire["state"] != "missing":
-        print(f"{DISPLAY_NAME}: adopt-defaults refused: owner intent is {ire['state']}"
+        print(f"{DISPLAY_NAME}: adopt-defaults refused: owner order is {ire['state']}"
               + (f" ({ire['detail']})" if ire["detail"] else ""), file=sys.stderr); return 1
     state = sup._read_json(sup._supervisor_state_path(state_root, bot_id))
     if isinstance(state, dict) and state.get("dry_run") is True:
         print(f"{DISPLAY_NAME}: adopt-defaults refused: saved supervisor state says dry_run", file=sys.stderr); return 1
     try:
-        sup._write_intent(state_root, bot_id, "run")
-        sup._atomic_json(path, {"bot_id": bot_id, "state_root": str(state_root), **PLAIN_DEFAULTS, "adopted_defaults": True, "adopted_ts_ms": int(time.time() * 1000)})
+        sup._write_intent(state_root, bot_id, "run", PLAIN_DEFAULTS)
         sup._atomic_json(sup._started_marker_path(state_root, bot_id), {"ts_ms": int(time.time() * 1000)})
     except Exception as exc: print(f"{DISPLAY_NAME}: adopt-defaults failed: {exc}", file=sys.stderr); return 1
     print(f"{DISPLAY_NAME}: adopted plain default launch options for running MAREA at {state_root}"); return 0
@@ -345,17 +341,20 @@ def _cmd_status(args):
     state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
     bot_id = args.bot_id; live, falls = watchdog_liveness(state_root, bot_id), count_falls(state_root, bot_id)
     sup_live, intent = sup._supervisor_liveness(state_root, bot_id), sup.intent_info(state_root, bot_id)
-    last_missing = not sup._last_start_path(state_root, bot_id).is_file()
     payload = {"display_name": DISPLAY_NAME, "bot_id": bot_id, "state_root": str(state_root), "running": bool(live.get("running")),
                "pid": live.get("pid"), "detail": live.get("detail"), "falls": int(falls), "supervisor": sup_live,
-               "intent": intent, "last_start_missing": bool(last_missing)}
+               "intent": intent}
     if args.json: print(json.dumps(payload, indent=2)); return 0
     print(f"{DISPLAY_NAME} watchdog (bot_id={bot_id}) running={payload['running']} "
           f"pid={payload['pid']} falls={payload['falls']} state_root={state_root}")
     print(f"  supervisor: state={sup_live.get('state')} ({sup_live.get('detail')})")
     print(f"  intent: want={intent.get('want')} id={intent.get('id')} state={intent.get('state')}")
+    if intent.get("order_issue") == "missing":
+        print("  order: missing (run keep_marea_alive.py adopt-defaults or start)")
+    elif intent.get("order_issue") == "run without valid launch options":
+        print(f"  order: run without valid launch options ({intent.get('options_error')}); "
+              "not started (run start or keep_marea_alive.py adopt-defaults)")
     print(f"  watchdog: running={payload['running']}")
-    print("  last_start: missing (run keep_marea_alive.py adopt-defaults)" if last_missing else "  last_start: present")
     for line in _worker_status_lines(state_root, bot_id): print(line)
     return 0
 def build_parser():

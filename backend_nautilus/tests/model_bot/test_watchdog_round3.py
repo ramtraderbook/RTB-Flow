@@ -45,8 +45,6 @@ def close_seal(sealed):
 def _started(root: Path, *, intent=None):
     sup._started_marker_path(root, BOT).parent.mkdir(parents=True, exist_ok=True)
     sup._started_marker_path(root, BOT).touch()
-    sup._atomic_json(sup._last_start_path(root, BOT), {
-        "bot_id": BOT, "state_root": str(root), **wd.PLAIN_DEFAULTS})
 
 
 def _args(root: Path, *, dry_run=True):
@@ -85,7 +83,6 @@ def test_intent_missing_is_not_run_and_adopt_defaults_writes_run(tmp_path, monke
     w.tick(1000.0); w.tick(1020.0)
     assert calls == []
     monkeypatch.undo()
-    sup._last_start_path(root, BOT).unlink()
     # adopt-defaults writes run when missing, and never over an existing intent.
     lock_path = sup._lock_path(root, BOT)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,11 +95,12 @@ def test_intent_missing_is_not_run_and_adopt_defaults_writes_run(tmp_path, monke
     try:
         assert holder.stdout.readline().strip() == "ok"
         assert wd.main(["adopt-defaults", "--state-root", str(root)]) == 0
-        assert sup.intent_result(root, BOT)["state"] == "run"
+        adopted = sup.intent_result(root, BOT)
+        assert adopted["state"] == "run" and adopted["options_valid"] is True
+        assert adopted["options"]["dry_run"] is False
     finally:
         _kill_tree(holder)
-    # Existing intent (even stop) is never overwritten by adopt-defaults.
-    sup._last_start_path(root, BOT).unlink()
+    # Existing order (even stop) is never overwritten by adopt-defaults.
     sup._write_intent(root, BOT, "stop")
     holder = subprocess.Popen(
         [sys.executable, "-B", "-c",
@@ -163,7 +161,7 @@ def test_owner_start_intent_write_failure_launches_nothing(tmp_path, monkeypatch
     root = tmp_path / "paper"
     path = sup._intent_path(root, BOT)
     path.parent.mkdir(parents=True, exist_ok=True)
-    sup._write_intent(root, BOT, "run")
+    sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
     sealed = seal(path)
     spawned = []
     monkeypatch.setattr(sup, "_spawn_detached", lambda *a, **k: spawned.append(a) or 1)
@@ -196,7 +194,7 @@ def test_stop_with_share_denied_intent_uses_legacy_stop_and_reports_not_recorded
     try:
         assert sc.start(root).returncode == 0
         ip = sup._intent_path(root, BOT)
-        sup._write_intent(root, BOT, "run")
+        sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
         sealed = seal(ip)
         try:
             result = sc.run_script("model_paper_supervisor.py",
@@ -258,21 +256,20 @@ def test_stop_then_quick_start_with_slow_stopping_workers_ends_running(tmp_path)
         cleanup(sc, root)
 
 
-# 4 last_start saved before launch; failure launches nothing
+# 4 one record carries order and options; failed record write launches nothing
 def test_start_saves_options_before_launch_and_refuses_if_it_cannot(tmp_path, capsys):
     root = tmp_path / "paper"
-    path = sup._last_start_path(root, BOT)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("{}", encoding="utf-8")
-    sealed = seal(path)
+    sup._write_intent(root, BOT, "stop")
+    sealed = seal(sup._intent_path(root, BOT))
     sc = Scratch(tmp_path / "sc")
     try:
         result = sc.run_script("model_paper_supervisor.py",
-                               ["start", "--state-root", str(root)], timeout=20)
+                               ["start", "--state-root", str(root),
+                                "--decision-source", str(tmp_path / "x")], timeout=20)
         assert result.returncode != 0
-        assert "last_start" in result.stdout.lower() or "launch options" in result.stdout.lower()
+        assert "nothing launched" in result.stdout.lower()
         assert "Traceback" not in result.stdout
-        assert not sup._probe_supervisor_lock(root, BOT) == "held"
+        assert sup._probe_supervisor_lock(root, BOT) != "held"
         assert counts(root) == (0, 0, 0)
     finally:
         close_seal(sealed)
@@ -373,7 +370,7 @@ def test_supervisor_retries_lock_after_brief_probe(tmp_path):
     root = tmp_path / "state"
     lock_path = sup._lock_path(root, BOT)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    sup._write_intent(root, BOT, "run")
+    sup._write_intent(root, BOT, "run", wd.PLAIN_DEFAULTS)
     sup._started_marker_path(root, BOT).touch()
     lock = _hold_lock(lock_path)
     proc = subprocess.Popen(
