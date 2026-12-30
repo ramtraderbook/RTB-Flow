@@ -195,29 +195,41 @@ def _lock_path(state_root: Path, bot_id: str) -> Path:
     return _supervisor_dir(state_root, bot_id) / "supervisor.lock"
 
 
-def _stop_intent_path(state_root: Path, bot_id: str) -> Path:
-    """Durable owner intent written by stop and cleared only by a successful start."""
-    return _supervisor_dir(state_root, bot_id) / "stop.intent"
+def _intent_path(state_root: Path, bot_id: str) -> Path:
+    """Single owner intent file: last writer wins (run or stop)."""
+    return _supervisor_dir(state_root, bot_id) / "intent.json"
 
 
-def _stop_intent_token(state_root: Path, bot_id: str) -> str | None:
-    path = _stop_intent_path(state_root, bot_id)
-    try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+def read_intent(state_root: Path, bot_id: str) -> dict | None:
+    data = _read_json(_intent_path(state_root, bot_id))
+    if not isinstance(data, dict) or data.get("want") not in ("run", "stop"):
         return None
-    except OSError:
-        return "<unreadable>"
+    return data
 
 
-def _write_stop_intent(state_root: Path, bot_id: str) -> str:
-    token = uuid.uuid4().hex
-    _atomic_json(_stop_intent_path(state_root, bot_id), {
-        "id": token,
-        "ts_ms": int(time.time() * 1000),
-        "pid": os.getpid(),
+def _intent_want(state_root: Path, bot_id: str) -> str | None:
+    data = read_intent(state_root, bot_id)
+    return data.get("want") if data else None
+
+
+def intent_info(state_root: Path, bot_id: str) -> dict:
+    path = _intent_path(state_root, bot_id)
+    if not path.exists():
+        return {"present": False, "want": None, "id": None, "ts_ms": None}
+    data = read_intent(state_root, bot_id)
+    if data is None:
+        return {"present": True, "want": None, "id": None, "ts_ms": None,
+                "unreadable": True}
+    return {"present": True, "want": data.get("want"),
+            "id": data.get("id"), "ts_ms": data.get("ts_ms")}
+
+
+def _write_intent(state_root: Path, bot_id: str, want: str) -> str:
+    ident = uuid.uuid4().hex
+    _atomic_json(_intent_path(state_root, bot_id), {
+        "want": want, "id": ident, "ts_ms": int(time.time() * 1000),
     })
-    return token
+    return ident
 
 
 def _operation_lock_path(state_root: Path, bot_id: str) -> Path:
@@ -230,10 +242,6 @@ def _started_marker_path(state_root: Path, bot_id: str) -> Path:
 
 def _last_start_path(state_root: Path, bot_id: str) -> Path:
     return _supervisor_dir(state_root, bot_id) / "last_start.json"
-
-
-def _supervisor_identity_path(state_root: Path, bot_id: str) -> Path:
-    return _supervisor_dir(state_root, bot_id) / "supervisor.identity.json"
 
 
 def _acquire_operation_lock(state_root: Path, bot_id: str, timeout: float):
@@ -249,111 +257,34 @@ def _acquire_operation_lock(state_root: Path, bot_id: str, timeout: float):
         time.sleep(0.05)
 
 
-def _cmdline_is_supervisor(command: list[str], state_root: Path, bot_id: str) -> bool:
-    def option(name: str) -> str | None:
-        return command[command.index(name) + 1] if name in command[:-1] else None
-
-    if not any(Path(part).name == "model_paper_supervisor.py" for part in command):
-        return False
-    if "_supervise" not in command:
-        return False
-    if option("--bot-id") != bot_id:
-        return False
-    root = option("--state-root")
-    if not root:
-        return False
+def _probe_supervisor_lock(state_root: Path, bot_id: str) -> str:
+    """Lock-only liveness probe: held, free, or error (cannot verify)."""
+    path = _lock_path(state_root, bot_id)
+    if not path.exists():
+        return "free"
     try:
-        return Path(root).resolve() == Path(state_root).resolve()
-    except OSError:
-        return False
-
-
-def _write_supervisor_identity(state_root: Path, bot_id: str) -> None:
-    import psutil
-
-    me = psutil.Process()
-    _atomic_json(
-        _supervisor_identity_path(state_root, bot_id),
-        {
-            "pid": int(me.pid),
-            "create_time": float(me.create_time()),
-            "bot_id": bot_id,
-            "state_root": str(Path(state_root).resolve()),
-        },
-    )
+        return "held" if _is_locked(path) else "free"
+    except Exception:
+        return "error"
 
 
 def _supervisor_liveness(state_root: Path, bot_id: str) -> dict:
-    """Three-valued liveness: alive, dead (lock free), or unknown (cannot verify)."""
-    lock_path = _lock_path(state_root, bot_id)
-    locked = _is_locked(lock_path) if lock_path.exists() else False
-    if not locked:
+    """Three-valued liveness by the supervisor lock only."""
+    probe = _probe_supervisor_lock(state_root, bot_id)
+    if probe == "error":
+        return {"state": "unknown", "alive": False, "locked": None, "pid": None,
+                "detail": "cannot verify: supervisor lock probe failed"}
+    if probe == "free":
         return {"state": "dead", "alive": False, "locked": False, "pid": None,
                 "detail": "dead: supervisor lock is free"}
-
-    def unknown(pid=None, detail="cannot verify: supervisor process"):
-        return {"state": "unknown", "alive": True, "locked": True, "pid": pid,
-                "detail": detail}
-
-    identity_path = _supervisor_identity_path(state_root, bot_id)
-    if identity_path.exists():
-        try:
-            raw = identity_path.read_text(encoding="utf-8")
-            identity = json.loads(raw)
-            if not isinstance(identity, dict):
-                raise ValueError("identity is not an object")
-        except (OSError, ValueError):
-            return unknown(None, "cannot verify: identity file unreadable or half-written")
-        pid = identity.get("pid")
-        born = identity.get("create_time")
-        if not pid or born is None:
-            return unknown(pid, "cannot verify: incomplete supervisor identity")
-        try:
-            import psutil
-
-            proc = psutil.Process(int(pid))
-            alive = proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-            actual_born = proc.create_time()
-        except Exception as exc:
-            if isinstance(exc, getattr(__import__("psutil"), "AccessDenied", ())):
-                return unknown(pid, "cannot verify: access denied reading supervisor process")
-            return unknown(pid, "cannot verify: process read error")
-        if not alive or abs(actual_born - float(born)) > 1.0:
-            return unknown(pid, "cannot verify: pid or creation time does not match")
-        try:
-            same_root = (
-                identity.get("bot_id") == bot_id
-                and Path(identity.get("state_root") or "").resolve()
-                == Path(state_root).resolve()
-            )
-        except OSError:
-            same_root = False
-        if not same_root:
-            return unknown(pid, "cannot verify: identity does not match this bot/state root")
-        return {"state": "alive", "alive": True, "locked": True,
-                "pid": int(pid), "detail": "verified"}
-
-    pid_path = _supervisor_dir(state_root, bot_id) / "supervisor.pid"
-    if not pid_path.exists():
-        return unknown(None, "cannot verify: lock held without supervisor pid")
+    pid = None
     try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        pid = int((_supervisor_dir(state_root, bot_id) / "supervisor.pid").read_text(
+            encoding="utf-8").strip())
     except (OSError, ValueError):
-        return unknown(None, "cannot verify: supervisor pid unreadable or half-written")
-    try:
-        import psutil
-
-        proc = psutil.Process(pid)
-        alive = proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-        command = proc.cmdline() if alive else []
-    except Exception as exc:
-        if isinstance(exc, getattr(__import__("psutil"), "AccessDenied", ())):
-            return unknown(pid, "cannot verify: access denied reading supervisor process")
-        return unknown(pid, "cannot verify: process read error")
-    if alive and _cmdline_is_supervisor(command, state_root, bot_id):
-        return {"state": "alive", "alive": True, "locked": True, "pid": pid,
-                "detail": "verified older supervisor"}
-    return unknown(pid, "cannot verify: command does not match this supervisor")
+        pass
+    return {"state": "alive", "alive": True, "locked": True, "pid": pid,
+            "detail": "alive: supervisor lock is held"}
 
 def _write_control(state_root: Path, bot_id: str, accounts, command: str) -> list[str]:
     written = []
@@ -409,18 +340,25 @@ def _identify_worker(state_root: Path, bot_id: str, account: str, *, cleanup: bo
         command = process.cmdline()
     except Exception:
         return stale("its process is gone")
-    if abs(born - float(record.get("create_time") or 0.0)) > 1.0:
+    try:
+        recorded_born = float(record.get("create_time") or 0.0)
+    except (TypeError, ValueError):
+        return stale("its process record is malformed")
+    if abs(born - recorded_born) > 1.0:
         return stale("the pid now belongs to a newer process")
 
     def option(name: str) -> str | None:
         return command[command.index(name) + 1] if name in command[:-1] else None
 
-    ours = (
-        any(Path(part).name == "run_model_paper.py" for part in command)
-        and option("--account") == account
-        and option("--bot-id") == bot_id
-        and Path(option("--state-root") or ".").resolve() == Path(state_root).resolve()
-    )
+    try:
+        ours = (
+            any(Path(part).name == "run_model_paper.py" for part in command)
+            and option("--account") == account
+            and option("--bot-id") == bot_id
+            and Path(option("--state-root") or ".").resolve() == Path(state_root).resolve()
+        )
+    except (OSError, ValueError):
+        ours = False
     if not ours:
         return stale("its command line is not this worker")
     return "ours", process
@@ -674,10 +612,6 @@ def _run_supervisor(args) -> int:
     logger.addHandler(handler)
     logger.propagate = False
     (sup_dir / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
-    try:
-        _write_supervisor_identity(state_root, bot_id)
-    except Exception:
-        pass
 
     worker_args = _worker_common_args(args)
     workers = {
@@ -712,7 +646,11 @@ def _run_supervisor(args) -> int:
     try:
         while True:
             now = time.time()
-            stop_requested = stop_path.is_file() or not running
+            intent = read_intent(state_root, bot_id)
+            if intent is not None:
+                stop_requested = intent.get("want") == "stop" or not running
+            else:
+                stop_requested = stop_path.is_file() or not running
             if stop_requested and stop_seen_at is None:
                 stop_seen_at = now
                 for account, child in workers.items():
@@ -772,10 +710,6 @@ def _run_supervisor(args) -> int:
     finally:
         lock.release()
         try:
-            _supervisor_identity_path(state_root, bot_id).unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
             (sup_dir / "supervisor.pid").unlink(missing_ok=True)
         except OSError:
             pass
@@ -798,11 +732,11 @@ def _read_account_state(state_root: Path, bot_id: str, account: str) -> dict | N
     return _read_json(_account_dir(state_root, bot_id, account) / "state.json")
 
 
-def cmd_start(args, *, _operation_lock_held: bool = False, abort_check=None) -> int:
+def cmd_start(args, *, _operation_lock_held: bool = False,
+              write_intent: bool = True, abort_check=None) -> int:
     state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
     bot_id = args.bot_id
     dry_run = bool(args.dry_run)
-    initial_stop_token = _stop_intent_token(state_root, bot_id)
     if args.synthetic_decisions and (not dry_run or args.decision_source or args.config):
         print(f"{DISPLAY_NAME}: --synthetic-decisions needs --dry-run and no "
               "--decision-source or --config", file=sys.stderr)
@@ -822,6 +756,8 @@ def cmd_start(args, *, _operation_lock_held: bool = False, abort_check=None) -> 
                     return 2
             except OSError:
                 pass
+    if write_intent:
+        _write_intent(state_root, bot_id, "run")
     op_lock = None
     if not _operation_lock_held:
         op_lock = _acquire_operation_lock(state_root, bot_id, OP_LOCK_TIMEOUT_S)
@@ -831,17 +767,43 @@ def cmd_start(args, *, _operation_lock_held: bool = False, abort_check=None) -> 
             return 1
     try:
         return _cmd_start_under_lock(args, state_root, bot_id, dry_run,
-                                     initial_stop_token, abort_check)
+                                     write_intent, abort_check)
     finally:
         if op_lock is not None:
             op_lock.release()
 
 
 def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
-                          initial_stop_token: str | None, abort_check=None) -> int:
+                          owner_start: bool, abort_check=None) -> int:
+    if _intent_want(state_root, bot_id) == "stop":
+        print(f"{DISPLAY_NAME}: start cancelled: a newer stop is in effect",
+              file=sys.stderr)
+        return 1
+    if abort_check is not None:
+        try:
+            if abort_check():
+                print(f"{DISPLAY_NAME}: start cancelled by watchdog stop request",
+                      file=sys.stderr)
+                return 97
+        except Exception:
+            pass
     if _is_locked(_lock_path(state_root, bot_id)):
-        print(f"{DISPLAY_NAME}: supervisor already running (bot_id={bot_id})")
-        return 0
+        saved = _read_json(_supervisor_state_path(state_root, bot_id)) or {}
+        if saved.get("stopping"):
+            wait_deadline = time.time() + STOP_TIMEOUT_S + 5.0
+            while time.time() < wait_deadline and _is_locked(_lock_path(state_root, bot_id)):
+                if abort_check is not None:
+                    try:
+                        if abort_check():
+                            print(f"{DISPLAY_NAME}: start wait aborted by watchdog stop request",
+                                  file=sys.stderr)
+                            return 97
+                    except Exception:
+                        pass
+                time.sleep(0.2)
+        if _is_locked(_lock_path(state_root, bot_id)):
+            print(f"{DISPLAY_NAME}: supervisor already running (bot_id={bot_id})")
+            return 0
     sup_dir = _supervisor_dir(state_root, bot_id)
     sup_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -876,7 +838,11 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
                 >= started_ms]
 
     deadline = time.time() + START_TIMEOUT_S
-    while time.time() < deadline and len(beating()) < len(ACCOUNT_IDS):
+    silent = list(ACCOUNT_IDS)
+    while time.time() < deadline:
+        silent = [a for a in ACCOUNT_IDS if a not in beating()]
+        if not silent:
+            break
         if abort_check is not None:
             try:
                 if abort_check():
@@ -885,10 +851,12 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
                     return 97
             except Exception:
                 pass
-        if not _pid_alive(pid) and not _is_locked(_lock_path(state_root, bot_id)):
+        # A dead launcher pid does not mean failure: the supervisor may still be
+        # starting (and a newer stop intent ends the wait promptly).
+        if not _pid_alive(pid) and not _is_locked(_lock_path(state_root, bot_id)) \
+                and _intent_want(state_root, bot_id) == "stop":
             break
         time.sleep(0.2)
-    silent = [a for a in ACCOUNT_IDS if a not in beating()]
     if silent:
         sup = _read_json(_supervisor_state_path(state_root, bot_id)) or {}
         why = "; ".join(
@@ -898,20 +866,19 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
               "run stop to end the supervisor.", file=sys.stderr)
         return 1
     try:
-        _atomic_json(_last_start_path(state_root, bot_id), {
-            "bot_id": bot_id,
-            "state_root": str(state_root),
-            "decision_source": args.decision_source,
-            "config": args.config,
-            "dry_run": dry_run,
-            "synthetic_decisions": bool(args.synthetic_decisions),
-            "synthetic_stage_seconds": float(args.synthetic_stage_seconds),
-            "poll_interval": args.poll_interval,
-            "log_level": str(args.log_level),
-        })
+        if owner_start:
+            _atomic_json(_last_start_path(state_root, bot_id), {
+                "bot_id": bot_id,
+                "state_root": str(state_root),
+                "decision_source": args.decision_source,
+                "config": args.config,
+                "dry_run": dry_run,
+                "synthetic_decisions": bool(args.synthetic_decisions),
+                "synthetic_stage_seconds": float(args.synthetic_stage_seconds),
+                "poll_interval": args.poll_interval,
+                "log_level": str(args.log_level),
+            })
         _atomic_json(_started_marker_path(state_root, bot_id), {"ts_ms": started_ms})
-        if _stop_intent_token(state_root, bot_id) == initial_stop_token:
-            _stop_intent_path(state_root, bot_id).unlink(missing_ok=True)
     except OSError:
         pass
     print(
@@ -924,14 +891,17 @@ def _cmd_start_under_lock(args, state_root: Path, bot_id: str, dry_run: bool,
 def cmd_stop(args) -> int:
     state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
     bot_id = args.bot_id
-    # Owner intent is durable before waiting for the operation lock.
-    _write_stop_intent(state_root, bot_id)
+    # Owner intent is durable before waiting for any lock.
+    _write_intent(state_root, bot_id, "stop")
     op_lock = _acquire_operation_lock(state_root, bot_id, OP_LOCK_TIMEOUT_S)
     if op_lock is None:
-        print(f"{DISPLAY_NAME}: another start, stop or reset-account is in progress",
-              file=sys.stderr)
+        print(f"{DISPLAY_NAME}: another start, stop or reset-account is in progress; "
+              "stop intent recorded", file=sys.stderr)
         return 1
     try:
+        if _intent_want(state_root, bot_id) != "stop":
+            print(f"{DISPLAY_NAME}: stop superseded by a newer start")
+            return 0
         stop_path = _stop_file(state_root, bot_id)
         stop_path.parent.mkdir(parents=True, exist_ok=True)
         stop_path.write_text(json.dumps({"ts_ms": int(time.time() * 1000)}), encoding="utf-8")
@@ -939,7 +909,14 @@ def cmd_stop(args) -> int:
         if locked:
             deadline = time.time() + STOP_TIMEOUT_S + 5.0
             while time.time() < deadline and _is_locked(_lock_path(state_root, bot_id)):
-                time.sleep(0.3)
+                if _intent_want(state_root, bot_id) != "stop":
+                    try:
+                        stop_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    print(f"{DISPLAY_NAME}: stop superseded by a newer start")
+                    return 0
+                time.sleep(0.25)
         if _is_locked(_lock_path(state_root, bot_id)):
             print(f"{DISPLAY_NAME}: supervisor did not stop within timeout", file=sys.stderr)
             return 1
@@ -965,11 +942,14 @@ def cmd_stop(args) -> int:
 def cmd_status(args) -> int:
     state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
     bot_id = args.bot_id
-    sup = _read_json(_supervisor_state_path(state_root, bot_id))
+    saved_sup = _read_json(_supervisor_state_path(state_root, bot_id))
+    sup = saved_sup if isinstance(saved_sup, dict) else {}
     liveness = _supervisor_liveness(state_root, bot_id)
     live_state = liveness.get("state") or (
         "alive" if liveness.get("alive") else "dead")
     locked = live_state == "alive"
+    intent = intent_info(state_root, bot_id)
+    last_start_missing = not _last_start_path(state_root, bot_id).is_file()
     try:
         from scripts import keep_marea_alive as watchdog_mod
 
@@ -980,15 +960,24 @@ def cmd_status(args) -> int:
         falls = 0
     accounts = {}
     real_workers = {}
+    saved_accounts = sup.get("accounts")
+    if not isinstance(saved_accounts, dict):
+        saved_accounts = {}
     for account in ACCOUNT_IDS:
-        state = _read_account_state(state_root, bot_id, account) or {}
-        sup_acc = ((sup or {}).get("accounts") or {}).get(account, {})
+        state = _read_account_state(state_root, bot_id, account)
+        if not isinstance(state, dict):
+            state = {}
+        sup_acc = saved_accounts.get(account)
+        if not isinstance(sup_acc, dict):
+            sup_acc = {}
         mismatch = state.get("config_mismatch")
         kind, detail = _identify_worker(state_root, bot_id, account, cleanup=False)
         if kind == "ours":
             real_worker = {"status": "running", "pid": int(detail.pid), "identity": kind}
         elif kind == "unverified":
-            record = _read_json(_account_dir(state_root, bot_id, account) / "worker.pid") or {}
+            record = _read_json(_account_dir(state_root, bot_id, account) / "worker.pid")
+            if not isinstance(record, dict):
+                record = {}
             real_worker = {"status": "unverified", "pid": record.get("pid"), "identity": kind}
         else:
             real_worker = {"status": "dead", "pid": None, "identity": kind}
@@ -1014,8 +1003,10 @@ def cmd_status(args) -> int:
         "supervisor_detail": liveness.get("detail"),
         "supervisor": sup,
         "accounts": accounts,
-        "dry_run": bool((sup or {}).get("dry_run")),
+        "dry_run": bool(sup.get("dry_run")),
         "state_root": str(state_root),
+        "intent": intent,
+        "last_start_missing": bool(last_start_missing),
         "watchdog_running": bool(wd_info.get("running")),
         "watchdog": wd_info,
         "falls": int(falls),
@@ -1042,16 +1033,25 @@ def cmd_status(args) -> int:
                 f"simulated=true"
             )
         for account in ACCOUNT_IDS:
-            saved = ((sup or {}).get("accounts") or {}).get(account, {})
+            saved = saved_accounts.get(account)
+            if not isinstance(saved, dict):
+                saved = {}
             real = real_workers[account]
             print(
                 f"  worker {account}: status={real['status']} pid={real['pid']} "
                 f"restarts={saved.get('restarts')} last_exit={saved.get('last_exit_reason')}"
             )
         print(
+            f"  intent: want={intent.get('want')} id={intent.get('id')}"
+        )
+        print(
             f"  watchdog: running={bool(wd_info.get('running'))} "
             f"pid={wd_info.get('pid')} falls={int(falls)}"
         )
+        if last_start_missing:
+            print("  last_start: missing (run keep_marea_alive.py adopt-defaults)")
+        else:
+            print("  last_start: present")
     return 0
 
 
