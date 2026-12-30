@@ -78,6 +78,105 @@ scripts\stop_model_paper.cmd
 - **flatten** closes the position. A running account reopens it at the next
   decision; pause first to stay flat. Repeating it during a close does nothing.
 
+## Watchdog (separate process, S14)
+
+A separate watchdog starts MAREA again if its supervisor and workers die on
+their own. It only starts; it never stops or terminates any process, never
+trades, does not edit account state, does not start with Windows and is not
+started by MAREA.
+
+```bat
+scripts\start_marea_watchdog.cmd
+scripts\stop_marea_watchdog.cmd
+.venv-nautilus\Scripts\python.exe scripts\keep_marea_alive.py status
+.venv-nautilus\Scripts\python.exe scripts\keep_marea_alive.py adopt-defaults
+```
+
+- **Owner intent (last order wins):** `_supervisor\intent.json` is the single
+  atomic owner record: `start` writes `{want: run, id, ts_ms, options}` in one
+  write; a `stop` record needs no options. The record is the only source of
+  launch options (there is no `last_start.json`); a revival uses the options
+  from the same record it reads with the order, never process command lines or
+  a second file. Reading it has four certain results: `run`, `stop`, `missing`,
+  `unreadable` (share-denied, corrupt or invalid); a `run` without valid
+  options is also never started. Only `start` writes `run` and only `stop`
+  writes `stop`, each as its first action before waiting for any lock. If the
+  one write fails, the previous record stays whole, `start` fails clearly and
+  launches nothing. If `stop` cannot record the intent, it retries briefly,
+  still sends the legacy stop request so MAREA stops, and returns non-zero
+  saying the order was not recorded and the watchdog could start it again.
+  `stop` only reports "superseded by a newer start" for a certain `run` with a
+  different id; an unreadable intent keeps it waiting and truthful at timeout.
+  The supervisor obeys the intent before launching workers and on every loop;
+  missing or unreadable keeps an already running supervisor unchanged, while
+  the watchdog and a revival launch workers only on a certain `run` with valid
+  options. The watchdog logs once when the order is missing, and once per
+  change for unreadable or run without valid options. A waiting `start`
+  overtaken by a newer stop says "cancelled by a newer stop", not `partial`.
+  Once shutdown has begun the supervisor always finishes it and exits; a later
+  `start` waits for the lock and launches a fresh supervisor. A blocked account
+  or an orphan heartbeat makes a start `partial` (non-zero, never `revived`),
+  ignoring any `supervisor_state` snapshot not written by the current
+  supervisor; a start succeeds only when both workers are owned by the current
+  supervisor with heartbeats newer than their start.
+- **How the watchdog decides:** one process (single-instance lock
+  `_supervisor\watchdog.lock`) loops about every 20 seconds on a monotonic
+  clock. It does nothing when the intent is `stop` or `missing`, or the state
+  root was never started. Otherwise it tests only the supervisor lock: held
+  means alive whoever holds it; free on two consecutive checks is a fall; a
+  probe error is unknown (no action, logged once per change). It holds the
+  operation lock without waiting while probing, so it never collides with a
+  start, stop or reset. The supervisor retries acquiring its lock briefly before
+  giving up, so a transient probe cannot reject a real start, while two
+  supervisors remain impossible. No pid, identity or command-line checks decide
+  liveness. A worker left without a supervisor is handled by the supervisor's
+  existing orphan verification (replaced, or reported `blocked` and retried
+  later). A transient access-denied/read error on a worker keeps its pid record,
+  reports `blocked` and retries on the normal schedule; the record is removed
+  only when the process is certainly gone or certainly another one.
+- **Launch options:** the one `intent.json` run record carries the exact
+  launch options; `start` and a revival use only those options. The file is
+  never separate from the order, so a refused or failed start leaves the
+  previous record whole. If the order is missing (MAREA started by an older
+  version) or is a run without valid options, the watchdog does not revive,
+  says so in its log and in both `status` commands, and suggests `start` or
+  `adopt-defaults`. If the running MAREA was started with plain defaults, the
+  owner runs `keep_marea_alive.py adopt-defaults`: it writes `run` plus the
+  plain default options in that one record only while the order is missing,
+  MAREA's lock is held and the saved supervisor state does not say `dry_run`.
+- **Backoff:** repeated failed attempts wait 20 s, 1, 2, 5, then at most 10
+  minutes; the next attempt is set before trying (a start or log failure
+  cannot skip it) and resets after 5 stable minutes. Paused or ended accounts
+  keep their status after a revival.
+- **Watchdog stop:** `stop` writes `_supervisor\watchdog.stop.request` and
+  polls at least once a second; the watchdog polls it too, including during a
+  revival wait (the wait is abandoned; a supervisor already launched keeps
+  running). Success is the watchdog lock being free; otherwise it exits
+  non-zero and kills nothing. A leftover request is cleared by the next
+  `start` and never stops a later watchdog.
+- **Logs:** the detached watchdog has stdin/stdout/stderr on the null device
+  and inherits no handles. It writes `_supervisor\watchdog.log` by
+  open-append-close per message and ignores any logging failure. `watchdog.log`
+  and `_supervisor\falls.jsonl` each rotate to one `.1` file at 1 MB; if
+  rotation fails (for example the backup is locked) the message is dropped
+  instead of growing past 2 MB. A confirmed fall is written once with its time,
+  last heartbeat, supervisor and worker pids, what was gone, and processes
+  created in the 3 minutes before the last heartbeat (pid, parent pid, image
+  name and creation time only; no script field or arguments). Each later
+  attempt is a short outcome line with the same `fall_id`; falls are counted by
+  id across the active log and `.1`.
+- **Truthful status:** both status commands report the supervisor by its lock
+  (`alive`, `dead`, or `cannot verify`), workers by their real process state
+  (including `blocked` when a worker cannot be read, tolerating malformed files
+  without a traceback), the intent (including `missing`/`unreadable`), the
+  order state (order missing, or run without valid launch options, with the
+  advice to run `start` or `adopt-defaults`), whether the watchdog is running
+  and the fall count. A live supervisor with a dead worker shows that worker as
+  `dead`. Healthy worker lines keep their existing format.
+- **Limits:** it does not survive a reboot; it is not a Windows service or
+  scheduled task. If the same thing kills the watchdog too, nothing revives
+  MAREA. It only revives a state root that has been started at least once.
+
 ## Closing (loss limits and flatten)
 
 The account shows `closing` until the position is really zero; only then is it
