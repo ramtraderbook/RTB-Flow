@@ -44,6 +44,7 @@ def _make_started_root(tmp_path: Path, *, statuses=("running", "running")) -> Pa
         "synthetic_decisions": False, "synthetic_stage_seconds": 45.0,
         "poll_interval": None, "log_level": "info",
     })
+    sup._write_intent(root, BOT, "run")
     return root
 
 
@@ -209,7 +210,7 @@ def test_blocked_orphan_is_logged_and_watchdog_waits(tmp_path, monkeypatch):
     assert len(calls) == 1
     rows = [json.loads(line) for line in
             wd._falls_path(root, BOT).read_text(encoding="utf-8").splitlines()]
-    assert "blocked" in rows[-1]["result"]
+    assert rows[-1]["result"] == "partial"
     w.tick(1030.0)
     assert len(calls) == 1
     w.tick(1040.0)

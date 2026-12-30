@@ -51,6 +51,8 @@ try:
         time.sleep(float((r / "delay").read_text()))
     while True:
         if (ctl / "stop.request").exists():
+            if (r / "stop_delay").exists():
+                time.sleep(float((r / "stop_delay").read_text()))
             break
         for command in ("pause", "flatten"):
             request = ctl / (command + ".request")
@@ -405,4 +407,32 @@ def test_watchdog_stop_during_revival_keeps_launched_marea(scratch, tmp_path, it
         stable_check(root, True)
         assert not scratch.watchdog_lock_held(root)
     finally:
+        _cleanup(scratch, root)
+
+@pytest.mark.parametrize("iteration", range(ITERATIONS))
+def test_stop_then_start_with_slow_stopping_workers_ends_running(scratch, tmp_path, iteration):
+    rng = random.Random(6000 + iteration)
+    root = build_root(scratch, tmp_path, f"slow-stop-start-{iteration}")
+    try:
+        assert scratch.start(root).returncode == 0
+        assert scratch.watchdog_start(root).returncode == 0
+        for account in ("A", "B"):
+            (root / BOT / account / "stop_delay").write_text(str(rng.uniform(0.35, 0.8)))
+        stop_proc = scratch.stop_async(root)
+        wait_for(lambda: (json.loads((root / BOT / "_supervisor" / "supervisor_state.json")
+                                     .read_text()).get("stopping")), timeout=10)
+        time.sleep(rng.uniform(0.05, 0.25))
+        start_proc = scratch.start_async(root)
+        stop_proc.communicate(timeout=90)
+        start_proc.communicate(timeout=90)
+        assert start_proc.returncode == 0, start_proc.stdout
+        wait_for(lambda: running(root), timeout=30)
+        state = json.loads((root / BOT / "_supervisor" / "supervisor_state.json").read_text())
+        assert {a: state["accounts"][a]["status"] for a in ("A", "B")} == {
+            "A": "running", "B": "running"}
+        stable_check(root, True)
+    finally:
+        for account in ("A", "B"):
+            try: (root / BOT / account / "stop_delay").unlink()
+            except OSError: pass
         _cleanup(scratch, root)

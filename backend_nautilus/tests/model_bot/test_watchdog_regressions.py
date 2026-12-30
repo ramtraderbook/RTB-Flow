@@ -22,6 +22,7 @@ def started(root: Path):
     p = sup._started_marker_path(root, BOT)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.touch()
+    sup._write_intent(root, BOT, "run")
 
 
 def _defaults(root: Path):
@@ -117,6 +118,7 @@ def test_stop_then_start_settles_running_after_stop_timed_out(tmp_path, monkeypa
 
     monkeypatch.setattr(sup, "_spawn_detached", fake_spawn)
     monkeypatch.setattr(sup, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(sup, "_worker_start_ok", lambda *a: (True, ""))
     assert sup.main(["start", "--state-root", str(tmp_path)]) == 0
     assert sup.read_intent(tmp_path, BOT)["want"] == "run"
     assert len(spawned) == 1 and sup._last_start_path(tmp_path, BOT).is_file()
@@ -481,27 +483,21 @@ def test_fall_log_has_evidence_relative_script_and_no_command_lines(
         assert row["gone"] == ["supervisor", "A", "B"]
         assert outcome["result"] == "revived"
         probes = row["processes_created_before_heartbeat"]
-        match = [p for p in probes if p["script"] == "scripts/run_model_paper.py"]
-        assert match
-        assert all(set(p) == {"pid", "ppid", "name", "create_time", "script"}
-                   for p in probes)
-        assert all(p["script"] is None or not Path(p["script"]).is_absolute()
+        assert probes
+        assert all(set(p) == {"pid", "ppid", "name", "create_time"}
                    for p in probes)
         raw = wd._falls_path(tmp_path, BOT).read_text(encoding="utf-8")
         assert secret not in raw and "--api-token" not in raw
         assert str(inside) not in raw and str(outside) not in raw
+        assert "script" not in raw
     finally:
         _kill_tree(proc)
 
 
-def test_script_metadata_only_relative_existing_file_in_repo():
-    inside = REPO / "scripts" / "run_model_paper.py"
-    assert wd._script_name(["python.exe", "-B", str(inside)]) == "scripts/run_model_paper.py"
-    assert wd._script_name(["python.exe", "-c", "secret='PRIVATE_CANARY'"]) is None
-    assert wd._script_name(["python.exe", "-Bc", "secret='PRIVATE_CANARY'"]) is None
-    assert wd._script_name(["python.exe", str(REPO / "missing.py")]) is None
-    assert wd._script_name(["python.exe", "scripts/run_model_paper.py"]) is None
-    assert wd._script_name(["python.exe", "/tmp/outside.py"]) is None
+def test_process_metadata_has_no_script_field():
+    assert not hasattr(wd, "_script_name")
+    rows = wd._recent_processes(int((time.time() + 1) * 1000))
+    assert rows and all(set(p) == {"pid", "ppid", "name", "create_time"} for p in rows)
 
 
 def test_logs_rotate_to_single_backup_at_one_mb(tmp_path):

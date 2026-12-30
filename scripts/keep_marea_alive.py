@@ -25,22 +25,28 @@ def _watchdog_stop_request_path(state_root, bot_id): return _sup_path(state_root
 def _falls_path(state_root, bot_id): return _sup_path(state_root, bot_id, "falls.jsonl")
 def _iso(ts_s): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_s))
 def _rotate_one(path):
+    """True when the file is ready for append; False when rotation is needed but failed."""
     try:
-        if path.is_file() and path.stat().st_size >= LOG_MAX_BYTES:
-            os.replace(path, path.with_name(path.name + ".1"))
-    except OSError: pass
+        if not path.is_file() or path.stat().st_size < LOG_MAX_BYTES:
+            return True
+        os.replace(path, path.with_name(path.name + ".1"))
+        return True
+    except OSError:
+        return False
 def _safe_log(message, *args, path=None, level="WARNING"):
-    """Open-append-close one line; any logging failure is ignored."""
+    """Open-append-close one line; any logging failure is ignored, drop on failed rotation."""
     try:
         if path is None: return
-        target = Path(path); target.parent.mkdir(parents=True, exist_ok=True); _rotate_one(target)
+        target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
+        if not _rotate_one(target): return
         text = message % args if args else str(message)
         with open(target, "a", encoding="utf-8") as fh: fh.write(f"{_iso(time.time())} {level} {text}\n")
     except Exception: pass
 def _safe_append(path, record):
     try:
         target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
-        _rotate_one(target); append_jsonl(target, record)
+        if not _rotate_one(target): return
+        append_jsonl(target, record)
     except Exception:
         _safe_log("could not append fall log %s; recovery continues", path, path=path)
 def _watchdog_stop_requested(state_root, bot_id):
@@ -60,29 +66,20 @@ def watchdog_liveness(state_root, bot_id):
             "detail": "alive: watchdog lock is held" if running else "down"}
 def count_falls(state_root, bot_id):
     seen = set()
-    try: raw = _falls_path(Path(state_root), bot_id).read_bytes()
-    except OSError: return 0
-    for line in raw.split(b"\n"):
-        if not line.strip(): continue
-        try: row = json.loads(line.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError): continue
-        if isinstance(row, dict) and row.get("fall_id"): seen.add(str(row["fall_id"]))
+    falls = _falls_path(Path(state_root), bot_id)
+    for path in (falls.with_name(falls.name + ".1"), falls):
+        try: raw = path.read_bytes()
+        except OSError: continue
+        for line in raw.split(b"\n"):
+            if not line.strip(): continue
+            try: row = json.loads(line.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError): continue
+            if isinstance(row, dict) and row.get("fall_id"): seen.add(str(row["fall_id"]))
     return len(seen)
 def _ever_started(state_root, bot_id):
     if sup._started_marker_path(state_root, bot_id).is_file(): return True
     if sup._supervisor_state_path(state_root, bot_id).is_file(): return True
     return any((sup._account_dir(state_root, bot_id, a) / "state.json").is_file() for a in ACCOUNT_IDS)
-def _script_name(command):
-    """Relative path of the first absolute existing file argument inside repo."""
-    if not command: return None
-    try: root = ROOT.resolve()
-    except OSError: return None
-    for part in list(command)[1:]:
-        try:
-            candidate = Path(str(part)); resolved = candidate.resolve()
-            if candidate.is_absolute() and resolved.is_file(): return resolved.relative_to(root).as_posix()
-        except (OSError, ValueError): continue
-    return None
 def _recent_processes(heartbeat_ms):
     if not heartbeat_ms: return []
     start_ms, end_ms, out = int(heartbeat_ms) - PROCESS_LOOKBACK_MS, int(heartbeat_ms), []
@@ -92,7 +89,7 @@ def _recent_processes(heartbeat_ms):
             try:
                 created = float(proc.create_time())
                 if start_ms <= created * 1000.0 <= end_ms:
-                    out.append({"pid": int(proc.pid), "ppid": int(proc.ppid()), "name": proc.name(), "create_time": created, "script": _script_name(proc.cmdline())})
+                    out.append({"pid": int(proc.pid), "ppid": int(proc.ppid()), "name": proc.name(), "create_time": created})
             except Exception: continue
     except Exception: return []
     out.sort(key=lambda row: (row["create_time"], row["pid"])); return out
@@ -142,18 +139,21 @@ class Watchdog:
         self.dead_checks = self.fall_attempt = self.backoff_index = 0
         self.alive_since = self.active_fall = self._last_mono = None
         self.next_attempt = 0.0; self.missing_noted = self._unknown_logged = False
+        self._intent_unreadable_logged = False
     def _reset_for_stop(self):
         self.dead_checks = self.fall_attempt = self.backoff_index = 0; self.alive_since = self.active_fall = None
         self.next_attempt = 0.0; self.missing_noted = self._unknown_logged = False
+        self._intent_unreadable_logged = False
     def _start(self, args):
         if self._start_fn is not None: return int(self._start_fn(args))
         return int(sup.cmd_start(args, _operation_lock_held=True, write_intent=False, abort_check=self._stop_check))
     def _outcome_result(self, rc):
         if rc == 0: return "revived"
+        if rc == 2: return "partial"
         saved = sup._read_json(sup._supervisor_state_path(self.state_root, self.bot_id))
         accounts = saved.get("accounts") if isinstance(saved, dict) else None
         if isinstance(accounts, dict) and any(isinstance(i, dict) and i.get("status") == "blocked" for i in accounts.values()):
-            return f"blocked_orphan (start rc={rc})"
+            return "partial"
         return f"failed_rc_{rc}"
     def _append_outcome(self, attempt, result, finished, rc):
         _safe_append(_falls_path(self.state_root, self.bot_id), {
@@ -168,7 +168,18 @@ class Watchdog:
             if self._last_mono is not None and mono < self._last_mono: mono = self._last_mono + max(self.interval, 0.05)
             wall = float(now) if float(now) > 1_000_000_000 else wall_start
         self._last_mono = mono
-        if sup._intent_want(self.state_root, self.bot_id) == "stop": return self._reset_for_stop()
+        ire = sup.intent_result(self.state_root, self.bot_id, retries=sup.INTENT_RETRIES)
+        if ire["state"] == "stop": return self._reset_for_stop()
+        if ire["state"] == "unreadable":
+            if not self._intent_unreadable_logged:
+                self._intent_unreadable_logged = True
+                _safe_log("%s watchdog: owner intent unreadable (%s); no action",
+                          DISPLAY_NAME, ire["detail"], path=self.log_path)
+            return
+        if ire["state"] != "run":
+            self._intent_unreadable_logged = False
+            return
+        self._intent_unreadable_logged = False
         if not _ever_started(self.state_root, self.bot_id): self.dead_checks, self._unknown_logged = 0, False; return
         if self._stop_check is not None:
             try:
@@ -180,7 +191,14 @@ class Watchdog:
         if not acquired: return
         attempted, rc = False, 1
         try:
-            if sup._intent_want(self.state_root, self.bot_id) == "stop": return self._reset_for_stop()
+            ire2 = sup.intent_result(self.state_root, self.bot_id, retries=sup.INTENT_RETRIES)
+            if ire2["state"] == "stop": return self._reset_for_stop()
+            if ire2["state"] != "run":
+                if ire2["state"] == "unreadable" and not self._intent_unreadable_logged:
+                    self._intent_unreadable_logged = True
+                    _safe_log("%s watchdog: owner intent unreadable (%s); no action",
+                              DISPLAY_NAME, ire2["detail"], path=self.log_path)
+                return
             if not _ever_started(self.state_root, self.bot_id):
                 self.dead_checks = 0; return
             probe = sup._probe_supervisor_lock(self.state_root, self.bot_id)
@@ -296,13 +314,18 @@ def _cmd_adopt_defaults(args):
         print(f"{DISPLAY_NAME}: adopt-defaults refused: {detail}", file=sys.stderr); return 1
     path = sup._last_start_path(state_root, bot_id)
     if path.exists(): print(f"{DISPLAY_NAME}: adopt-defaults refused: last_start.json already exists", file=sys.stderr); return 1
+    ire = sup.intent_result(state_root, bot_id, retries=sup.INTENT_RETRIES)
+    if ire["state"] != "missing":
+        print(f"{DISPLAY_NAME}: adopt-defaults refused: owner intent is {ire['state']}"
+              + (f" ({ire['detail']})" if ire["detail"] else ""), file=sys.stderr); return 1
     state = sup._read_json(sup._supervisor_state_path(state_root, bot_id))
     if isinstance(state, dict) and state.get("dry_run") is True:
         print(f"{DISPLAY_NAME}: adopt-defaults refused: saved supervisor state says dry_run", file=sys.stderr); return 1
     try:
+        sup._write_intent(state_root, bot_id, "run")
         sup._atomic_json(path, {"bot_id": bot_id, "state_root": str(state_root), **PLAIN_DEFAULTS, "adopted_defaults": True, "adopted_ts_ms": int(time.time() * 1000)})
         sup._atomic_json(sup._started_marker_path(state_root, bot_id), {"ts_ms": int(time.time() * 1000)})
-    except OSError as exc: print(f"{DISPLAY_NAME}: adopt-defaults failed: {exc}", file=sys.stderr); return 1
+    except Exception as exc: print(f"{DISPLAY_NAME}: adopt-defaults failed: {exc}", file=sys.stderr); return 1
     print(f"{DISPLAY_NAME}: adopted plain default launch options for running MAREA at {state_root}"); return 0
 def _worker_status_lines(state_root, bot_id):
     saved = sup._read_json(sup._supervisor_state_path(state_root, bot_id))
@@ -311,9 +334,9 @@ def _worker_status_lines(state_root, bot_id):
     for account in ACCOUNT_IDS:
         kind, detail = sup._identify_worker(state_root, bot_id, account, cleanup=False)
         if kind == "ours": status, pid = "running", int(detail.pid)
-        elif kind == "unverified":
+        elif kind in ("unverified", "blocked"):
             record = sup._read_json(sup._account_dir(state_root, bot_id, account) / "worker.pid")
-            status, pid = "unverified", record.get("pid") if isinstance(record, dict) else None
+            status, pid = kind, record.get("pid") if isinstance(record, dict) else None
         else: status, pid = "dead", None
         acc = saved_accounts.get(account); acc = acc if isinstance(acc, dict) else {}
         lines.append(f"  worker {account}: status={status} pid={pid} restarts={acc.get('restarts')} last_exit={acc.get('last_exit_reason')}")
@@ -330,7 +353,7 @@ def _cmd_status(args):
     print(f"{DISPLAY_NAME} watchdog (bot_id={bot_id}) running={payload['running']} "
           f"pid={payload['pid']} falls={payload['falls']} state_root={state_root}")
     print(f"  supervisor: state={sup_live.get('state')} ({sup_live.get('detail')})")
-    print(f"  intent: want={intent.get('want')} id={intent.get('id')}")
+    print(f"  intent: want={intent.get('want')} id={intent.get('id')} state={intent.get('state')}")
     print(f"  watchdog: running={payload['running']}")
     print("  last_start: missing (run keep_marea_alive.py adopt-defaults)" if last_missing else "  last_start: present")
     for line in _worker_status_lines(state_root, bot_id): print(line)
